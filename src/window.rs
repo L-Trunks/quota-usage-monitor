@@ -2202,17 +2202,9 @@ fn refresh_usage_texts(state: &mut AppState) {
             show_remaining,
             poller::UsageWindowKind::Session,
         );
-        state.antigravity_weekly_text =
-            if antigravity.weekly.resets_at.is_none() && antigravity.weekly.percentage == 0.0 {
-                "--".to_string()
-            } else {
-                poller::format_line(
-                    &antigravity.weekly,
-                    strings,
-                    show_remaining,
-                    poller::UsageWindowKind::Weekly,
-                )
-            };
+        state.antigravity_weekly_text = poller::format_line(
+            &antigravity.weekly, strings, show_remaining, poller::UsageWindowKind::Weekly,
+        );
     } else if state.show_antigravity {
         let label = state.monitor.services[2]
             .error
@@ -3171,29 +3163,30 @@ fn total_widget_width_for(active_models: i32, language: LanguageId, appearance: 
 }
 
 fn total_widget_width() -> i32 {
-    let (active_models, language, appearance) = {
-        let state = lock_state();
-        state
-            .as_ref()
-            .map(|s| {
-                let visibility = effective_provider_visibility(s);
-                (
-                    active_model_count(
-                        visibility[0],
-                        visibility[1],
-                        visibility[2],
-                        visibility[3],
-                        visibility[4],
-                        visibility[5],
-                        visibility[6],
-                    ),
-                    s.language,
-                    s.appearance,
-                )
-            })
-            .unwrap_or((1, LanguageId::English, Appearance::default()))
+    let state = lock_state();
+    let Some(s) = state.as_ref() else {
+        return total_widget_width_for(1, LanguageId::English, Appearance::default());
     };
-    total_widget_width_for(active_models, language, appearance)
+    let visible = effective_provider_visibility(s);
+    let count = visible.iter().filter(|&&on| on).count() as i32;
+    let appearance = s.appearance;
+    let reserved = total_widget_width_for(count, s.language, appearance);
+    if count == 0 || !appearance.is_dark(s.is_dark) || !s.has_poll_result {
+        return reserved;
+    }
+    let (_, max_text) = usage_layout_widths(s.language, appearance);
+    let hwnd = s.visual_hwnd.to_hwnd();
+    let dc = unsafe { GetDC(hwnd) };
+    if dc.is_invalid() { return reserved; }
+    let mut width = reserved - count * max_text;
+    for provider in ProviderId::ALL.into_iter().filter(|p| visible[p.index()]) {
+        let data = provider_display(s, provider);
+        let row_width = |show, text: &str| if show { usage_value_width(dc, text, appearance) } else { 0 };
+        width += row_width(s.show_session_window, &data.session_text)
+            .max(row_width(s.show_weekly_window, &data.weekly_text));
+    }
+    unsafe { ReleaseDC(hwnd, dc); }
+    width
 }
 
 fn claude_accent_color() -> Color {
@@ -3206,12 +3199,14 @@ fn custom_color(color: Option<[u8; 3]>, fallback: Color) -> Color {
         .unwrap_or(fallback)
 }
 
+const HUD_CORNER_RGB: u32 = 0x0b0d13;
+
 fn appearance_colors(appearance: Appearance, system_is_dark: bool) -> (Color, Color, Color) {
     match appearance.palette {
         Palette::System if system_is_dark => (
-            Color::from_hex("#1C1C1C"),
-            Color::from_hex("#888888"),
-            Color::from_hex("#444444"),
+            Color::new(32, 32, 32),
+            Color::new(244, 247, 252),
+            Color::new(65, 78, 98),
         ),
         Palette::System => (
             Color::from_hex("#F3F3F3"),
@@ -3219,9 +3214,9 @@ fn appearance_colors(appearance: Appearance, system_is_dark: bool) -> (Color, Co
             Color::from_hex("#AAAAAA"),
         ),
         Palette::HighContrastDark => (
-            Color::from_hex("#1C1C1C"),
-            Color::from_hex("#FFFFFF"),
-            Color::from_hex("#30343B"),
+            Color::new(11, 13, 18),
+            Color::new(244, 247, 252),
+            Color::new(26, 33, 48),
         ),
         Palette::HighContrastLight => (
             Color::from_hex("#F3F3F3"),
@@ -3234,9 +3229,9 @@ fn appearance_colors(appearance: Appearance, system_is_dark: bool) -> (Color, Co
 /// Reset times stay quieter than percentages; high-contrast palettes keep them legible.
 fn reset_text_color(appearance: Appearance, is_dark: bool) -> Color {
     Color::from_hex(match appearance.palette {
-        Palette::System if is_dark => "#B5B5B5",
+        Palette::System if is_dark => "#AEB9CC",
         Palette::System => "#666666",
-        Palette::HighContrastDark => "#D8D8D8",
+        Palette::HighContrastDark => "#8B95A8",
         Palette::HighContrastLight => "#38424C",
     })
 }
@@ -3609,7 +3604,7 @@ pub fn run() {
 
 /// Keep missing-window explanations aligned with the Codex quota cells.
 fn update_quota_tooltips() {
-    let (hwnd, regions) = {
+    let (hwnd, regions, obsidian) = {
         let state = lock_state();
         let Some(s) = state.as_ref() else { return };
         let mut regions = Vec::new();
@@ -3736,9 +3731,13 @@ fn update_quota_tooltips() {
                 left += width + s.appearance.provider_spacing.scaled_gap();
             }
         }
-        (s.visual_hwnd.to_hwnd(), regions)
+        (
+            s.visual_hwnd.to_hwnd(),
+            regions,
+            s.appearance.is_dark(s.is_dark),
+        )
     };
-    quota_tooltip::sync(hwnd, regions);
+    quota_tooltip::sync(hwnd, regions, obsidian);
 }
 
 /// Render opaque taskbar content with ClearType via UpdateLayeredWindow.
@@ -3874,7 +3873,8 @@ fn render_layered_to(target: Option<HWND>) -> bool {
         appearance.codex_accent,
         provider_icons::codex_color(appearance.is_dark(is_dark)),
     );
-    let antigravity_accent = antigravity_accent_color();
+    let antigravity_accent =
+        custom_color(appearance.antigravity_accent, antigravity_accent_color());
     let opencode_accent = custom_color(appearance.opencode_accent, opencode_accent_color());
     let cursor_accent = custom_color(appearance.cursor_accent, cursor_accent_color());
     let grok_accent = custom_color(appearance.grok_accent, grok_accent_color());
@@ -3981,7 +3981,7 @@ fn render_layered_to(target: Option<HWND>) -> bool {
 
         // System mode blends with the taskbar. High contrast modes use a solid
         // backdrop, so text stays legible even over translucent wallpapers.
-        let bg_bgr = bg_color.to_colorref();
+        let bg_rgb = u32::from_be_bytes([0, bg_color.r, bg_color.g, bg_color.b]);
         let bg_alpha = if appearance.palette == Palette::System {
             1u32
         } else {
@@ -3990,7 +3990,9 @@ fn render_layered_to(target: Option<HWND>) -> bool {
         let pixel_data = std::slice::from_raw_parts_mut(bits as *mut u32, pixel_count);
         for px in pixel_data.iter_mut() {
             let rgb = *px & 0x00FFFFFF;
-            if rgb == bg_bgr {
+            if appearance.palette == Palette::HighContrastDark && rgb == HUD_CORNER_RGB {
+                *px = 0;
+            } else if rgb == bg_rgb {
                 *px = (bg_alpha << 24) | if bg_alpha == 1 { 0 } else { rgb };
             } else {
                 *px = rgb | 0xFF000000;
@@ -4134,20 +4136,6 @@ fn paint_content(
 ) {
     unsafe {
         let is_dark = appearance.is_dark(is_dark);
-        let session_pct = usage_percent_for_display(language, session_pct);
-        let weekly_pct = usage_percent_for_display(language, weekly_pct);
-        let codex_session_pct = usage_percent_for_display(language, codex_session_pct);
-        let codex_weekly_pct = usage_percent_for_display(language, codex_weekly_pct);
-        let antigravity_session_pct = usage_percent_for_display(language, antigravity_session_pct);
-        let antigravity_weekly_pct = usage_percent_for_display(language, antigravity_weekly_pct);
-        let opencode_session_pct = usage_percent_for_display(language, opencode_session_pct);
-        let opencode_weekly_pct = usage_percent_for_display(language, opencode_weekly_pct);
-        let cursor_session_pct = usage_percent_for_display(language, cursor_session_pct);
-        let cursor_weekly_pct = usage_percent_for_display(language, cursor_weekly_pct);
-        let grok_session_pct = usage_percent_for_display(language, grok_session_pct);
-        let grok_weekly_pct = usage_percent_for_display(language, grok_weekly_pct);
-        let copilot_session_pct = usage_percent_for_display(language, copilot_session_pct);
-        let copilot_weekly_pct = usage_percent_for_display(language, copilot_weekly_pct);
         let (label_width, _) = usage_layout_widths(language, appearance);
 
         let client_rect = RECT {
@@ -4161,42 +4149,53 @@ fn paint_content(
         FillRect(hdc, &client_rect, bg_brush);
         let _ = DeleteObject(bg_brush);
 
-        // Left divider
-        let divider_h = sc(25);
-        let divider_top = (height - divider_h) / 2;
-        let divider_bottom = divider_top + divider_h;
+        if appearance.palette == Palette::HighContrastDark {
+            let corner = CreateSolidBrush(COLORREF(native_interop::colorref(11, 13, 19)));
+            FillRect(hdc, &client_rect, corner);
+            let radius = sc(10);
+            let panel = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
+            let surface = CreateSolidBrush(COLORREF(bg.to_colorref()));
+            let steel = CreateSolidBrush(COLORREF(native_interop::colorref(30, 37, 51)));
+            let _ = FillRgn(hdc, panel, surface);
+            let _ = FrameRgn(hdc, panel, steel, 1, 1);
+            let _ = DeleteObject(panel);
+            let _ = DeleteObject(corner);
+            let _ = DeleteObject(surface);
+            let _ = DeleteObject(steel);
+        } else if !is_dark {
+            // Left divider
+            let divider_h = sc(25);
+            let divider_top = (height - divider_h) / 2;
+            let divider_bottom = divider_top + divider_h;
 
-        let (div_left, div_right) = if is_dark {
-            ((80, 80, 80), (40, 40, 40))
-        } else {
-            ((160, 160, 160), (230, 230, 230))
-        };
+            let (div_left, div_right) = ((160, 160, 160), (230, 230, 230));
 
-        let left_brush = CreateSolidBrush(COLORREF(native_interop::colorref(
-            div_left.0, div_left.1, div_left.2,
-        )));
-        let left_rect = RECT {
-            left: 0,
-            top: divider_top,
-            right: sc(2),
-            bottom: divider_bottom,
-        };
-        FillRect(hdc, &left_rect, left_brush);
-        let _ = DeleteObject(left_brush);
+            let left_brush = CreateSolidBrush(COLORREF(native_interop::colorref(
+                div_left.0, div_left.1, div_left.2,
+            )));
+            let left_rect = RECT {
+                left: 0,
+                top: divider_top,
+                right: sc(2),
+                bottom: divider_bottom,
+            };
+            FillRect(hdc, &left_rect, left_brush);
+            let _ = DeleteObject(left_brush);
 
-        let right_brush = CreateSolidBrush(COLORREF(native_interop::colorref(
-            div_right.0,
-            div_right.1,
-            div_right.2,
-        )));
-        let right_rect = RECT {
-            left: sc(2),
-            top: divider_top,
-            right: sc(3),
-            bottom: divider_bottom,
-        };
-        FillRect(hdc, &right_rect, right_brush);
-        let _ = DeleteObject(right_brush);
+            let right_brush = CreateSolidBrush(COLORREF(native_interop::colorref(
+                div_right.0,
+                div_right.1,
+                div_right.2,
+            )));
+            let right_rect = RECT {
+                left: sc(2),
+                top: divider_top,
+                right: sc(3),
+                bottom: divider_bottom,
+            };
+            FillRect(hdc, &right_rect, right_brush);
+            let _ = DeleteObject(right_brush);
+        }
 
         let content_x = sc(LEFT_DIVIDER_W) + sc(DIVIDER_RIGHT_MARGIN);
         let row_gap = if height < sc(WIDGET_HEIGHT) {
@@ -4340,7 +4339,12 @@ fn paint_content(
                         icon_y,
                         icon_size,
                         provider.icon,
-                        icon_tint,
+                        if is_dark && appearance.provider_monochrome
+                        {
+                            Some([provider.accent.r, provider.accent.g, provider.accent.b])
+                        } else {
+                            icon_tint
+                        },
                     );
                 }
                 icon_x += model_usage_width(
@@ -4363,6 +4367,7 @@ fn paint_content(
                 is_dark,
                 appearance,
                 text_color,
+                language,
                 strings.session_window,
                 false,
                 &providers,
@@ -4384,6 +4389,7 @@ fn paint_content(
                 is_dark,
                 appearance,
                 text_color,
+                language,
                 strings.weekly_window,
                 true,
                 &providers,
@@ -4535,6 +4541,16 @@ fn complete_provider_poll(
         let mut fresh = AppUsageData::default();
         if completion.successful {
             let data = s.monitor.services[job.id].data.clone();
+            if diagnose::is_enabled() {
+                if let Some(usage) = &data {
+                    for (window, section) in [("session", &usage.session), ("weekly", &usage.weekly)] {
+                        if section.percentage.is_finite() {
+                            let reset = section.resets_at.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                            diagnose::log(format!("quota provider={} window={window} used={} reset_epoch={:?}", job.id, section.percentage, reset.map(|d| d.as_secs())));
+                        }
+                    }
+                }
+            }
             match job.id {
                 0 => fresh.claude_code = data,
                 1 => fresh.codex = data,
@@ -5307,6 +5323,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 TIMER_COUNTDOWN => {
                     update_display();
+                    position_at_taskbar_without_save();
                     render_layered();
                     schedule_countdown_timer();
                 }
@@ -5330,6 +5347,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 TIMER_FRESHNESS => {
                     update_display();
+                    position_at_taskbar_without_save();
                     render_layered();
                     if settings_ui::is_open() && refresh_settings_availability() {
                         publish_settings();
@@ -5345,6 +5363,7 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_USAGE_UPDATED => {
             check_theme_change();
             check_language_change();
+            position_at_taskbar_without_save();
             render_layered();
             schedule_countdown_timer();
             suppress_tray_reposition_for(Duration::from_millis(
@@ -6496,7 +6515,7 @@ fn widget_preview_image_impl(
         appearance.codex_accent,
         provider_icons::codex_color(appearance.is_dark(system_dark)),
     );
-    let antigravity = antigravity_accent_color();
+    let antigravity = custom_color(appearance.antigravity_accent, antigravity_accent_color());
     let opencode = custom_color(appearance.opencode_accent, opencode_accent_color());
     let cursor = custom_color(appearance.cursor_accent, cursor_accent_color());
     let grok = custom_color(appearance.grok_accent, grok_accent_color());
@@ -7695,6 +7714,7 @@ fn draw_row(
     is_dark: bool,
     appearance: Appearance,
     text_color: &Color,
+    language: LanguageId,
     label: &str,
     weekly: bool,
     providers: &[WidgetProvider<'_>; 7],
@@ -7708,7 +7728,12 @@ fn draw_row(
     let value_color = custom_color(appearance.usage_text_color, *text_color);
 
     unsafe {
-        let _ = SetTextColor(hdc, COLORREF(text_color.to_colorref()));
+        let label_color = if is_dark {
+            reset_text_color(appearance, is_dark)
+        } else {
+            *text_color
+        };
+        let _ = SetTextColor(hdc, COLORREF(label_color.to_colorref()));
         let label_font =
             quota_text::create_reset_font(sc(i32::from(appearance.window_label_font_size)));
         let previous_font = SelectObject(hdc, label_font);
@@ -7740,14 +7765,19 @@ fn draw_row(
             } else {
                 (provider.session_percent, provider.session_text)
             };
+            let accent = match (is_dark, percent) {
+                (true, p) if p >= 95.0 => Color::new(244, 63, 94),
+                (true, p) if p >= 80.0 => Color::new(245, 158, 11),
+                _ => *provider.accent,
+            };
             draw_usage_bar(
                 hdc,
                 model_x + provider_icon_width(appearance),
                 y,
                 segment_count,
-                percent,
+                usage_percent_for_display(language, percent),
                 text,
-                provider.accent,
+                &accent,
                 track,
                 &value_color,
                 provider_text_widths[index],

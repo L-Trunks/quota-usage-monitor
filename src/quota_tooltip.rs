@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 struct State {
     window: isize,
     owner: isize,
+    obsidian: bool,
     key: String,
     texts: Vec<Vec<u16>>,
 }
@@ -17,6 +18,7 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State {
     window: 0,
     owner: 0,
+    obsidian: false,
     key: String::new(),
     texts: Vec::new(),
 });
@@ -40,14 +42,14 @@ pub fn message(chinese: bool, weekly: bool) -> &'static str {
 
 /// Called on the UI thread as displayed data and freshness change. Rects
 /// are widget-client coordinates, so the tips also work when it is dragged.
-pub fn sync(owner: HWND, regions: Vec<(RECT, String)>) {
+pub fn sync(owner: HWND, regions: Vec<(RECT, String)>, obsidian: bool) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let key = regions
         .iter()
         .map(|(r, t)| format!("{},{},{},{}:{t}", r.left, r.top, r.right, r.bottom))
         .collect::<Vec<_>>()
         .join("|");
-    if state.owner == owner.0 as isize && state.key == key {
+    if state.owner == owner.0 as isize && state.key == key && state.obsidian == obsidian {
         return;
     }
     unsafe {
@@ -67,13 +69,14 @@ pub fn sync(owner: HWND, regions: Vec<(RECT, String)>) {
                     LPARAM(&info as *const _ as isize),
                 );
             }
-            if state.owner != owner.0 as isize {
+            if state.owner != owner.0 as isize || state.obsidian != obsidian {
                 let _ = DestroyWindow(old);
                 state.window = 0;
             }
         }
         state.owner = owner.0 as isize;
         state.key = key;
+        state.obsidian = obsidian;
         state.texts.clear();
         if regions.is_empty() {
             return;
@@ -101,6 +104,24 @@ pub fn sync(owner: HWND, regions: Vec<(RECT, String)>) {
                 state.key.clear();
                 return;
             };
+            if obsidian {
+                let bg = crate::native_interop::colorref(13, 16, 23);
+                let fg = crate::native_interop::colorref(244, 247, 252);
+                SendMessageW(window, TTM_SETTIPBKCOLOR, WPARAM(bg as usize), LPARAM(0));
+                SendMessageW(window, TTM_SETTIPTEXTCOLOR, WPARAM(fg as usize), LPARAM(0));
+                let margin = RECT {
+                    left: 8,
+                    top: 5,
+                    right: 8,
+                    bottom: 5,
+                };
+                SendMessageW(
+                    window,
+                    TTM_SETMARGIN,
+                    WPARAM(0),
+                    LPARAM(&margin as *const _ as isize),
+                );
+            }
             state.window = window.0 as isize;
             SendMessageW(window, TTM_SETMAXTIPWIDTH, WPARAM(0), LPARAM(420));
         }
@@ -170,18 +191,19 @@ mod tests {
                     (rect, message(true, false).into()),
                     (rect, message(true, true).into()),
                 ],
+                true,
             );
             let tooltip = HWND(STATE.lock().unwrap().window as *mut _);
             assert_eq!(
                 SendMessageW(tooltip, TTM_GETTOOLCOUNT, WPARAM(0), LPARAM(0)).0,
                 2
             );
-            sync(owner, vec![(rect, message(false, false).into())]);
+            sync(owner, vec![(rect, message(false, false).into())], true);
             assert_eq!(
                 SendMessageW(tooltip, TTM_GETTOOLCOUNT, WPARAM(0), LPARAM(0)).0,
                 1
             );
-            sync(owner, Vec::new());
+            sync(owner, Vec::new(), true);
             assert_eq!(
                 SendMessageW(tooltip, TTM_GETTOOLCOUNT, WPARAM(0), LPARAM(0)).0,
                 0
