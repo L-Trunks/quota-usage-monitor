@@ -7,12 +7,33 @@ use crate::diagnose;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, POINT, RECT, SYSTEMTIME};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO,
+    DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, GetObjectType, MonitorFromWindow,
+    ScreenToClient, HGDIOBJ, MONITORINFO,
     MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+thread_local! {
+    static RETAINED_PAINT_OBJECTS: std::cell::RefCell<Vec<HGDIOBJ>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// A failed selection restore can leave an owned font/pen selected until the private DC is gone.
+pub unsafe fn release_paint_object(object: impl Into<HGDIOBJ>) -> bool {
+    let object = object.into();
+    if DeleteObject(object).as_bool() { return true; }
+    if GetObjectType(object) != 0 {
+        RETAINED_PAINT_OBJECTS.with(|objects| objects.borrow_mut().push(object));
+    }
+    false
+}
+
+pub unsafe fn retry_paint_cleanup() {
+    RETAINED_PAINT_OBJECTS.with(|objects| objects.borrow_mut().retain(|&object| {
+        GetObjectType(object) != 0 && !DeleteObject(object).as_bool()
+    }));
+}
 
 // Window style constants
 pub const WS_POPUP_STYLE: u32 = 0x80000000;
@@ -227,6 +248,13 @@ pub struct WindowPosition {
     pub height: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayeredAttributes {
+    color_key: windows::Win32::Foundation::COLORREF,
+    alpha: u8,
+    flags: LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+}
+
 #[derive(Clone, Copy)]
 struct WindowSnapshot {
     parent: HWND,
@@ -234,6 +262,40 @@ struct WindowSnapshot {
     ex_style: i32,
     rect: RECT,
     visible: bool,
+    layered_attributes: Option<LayeredAttributes>,
+}
+
+impl WindowSnapshot {
+    unsafe fn capture(hwnd: HWND, parent: HWND, rect: RECT) -> Self {
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let mut attributes = LayeredAttributes {
+            color_key: windows::Win32::Foundation::COLORREF(0),
+            alpha: 0,
+            flags: LAYERED_WINDOW_ATTRIBUTES_FLAGS::default(),
+        };
+        // Per-pixel surfaces have no attributes set by SetLayeredWindowAttributes.
+        let layered_attributes = (ex_style & WS_EX_LAYERED.0 as i32 != 0
+            && GetLayeredWindowAttributes(
+                hwnd,
+                Some(&mut attributes.color_key),
+                Some(&mut attributes.alpha),
+                Some(&mut attributes.flags),
+            )
+            .is_ok())
+        .then_some(attributes);
+        Self {
+            parent,
+            style: GetWindowLongW(hwnd, GWL_STYLE),
+            ex_style,
+            rect,
+            visible: IsWindowVisible(hwnd).as_bool(),
+            layered_attributes,
+        }
+    }
+
+    fn restore_alpha(self, apply: impl FnOnce(LayeredAttributes) -> bool) -> bool {
+        self.layered_attributes.map_or(true, apply)
+    }
 }
 
 #[cfg(test)]
@@ -320,14 +382,10 @@ unsafe fn restore_window(hwnd: HWND, old: WindowSnapshot) -> bool {
     }
     let parent = has_parent(hwnd, old_parent);
 
-    if old_parent.is_none() && old.ex_style & WS_EX_LAYERED.0 as i32 != 0 {
-        let _ = SetLayeredWindowAttributes(
-            hwnd,
-            windows::Win32::Foundation::COLORREF(0),
-            255,
-            LWA_ALPHA,
-        );
-    }
+    let alpha = old.restore_alpha(|attributes| {
+        SetLayeredWindowAttributes(hwnd, attributes.color_key, attributes.alpha, attributes.flags)
+            .is_ok()
+    });
 
     let mut point = POINT {
         x: old.rect.left,
@@ -367,9 +425,9 @@ unsafe fn restore_window(hwnd: HWND, old: WindowSnapshot) -> bool {
     } else {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
-    let restored = style && ex_style && parent && positioned && topmost_cleared;
+    let restored = style && ex_style && parent && positioned && topmost_cleared && alpha;
     if diagnose::is_enabled() {
-        diagnose::log(format!("rollback result: restored={restored} style={style} ex_style={ex_style} parent={parent} positioned={positioned} topmost_cleared={topmost_cleared}"));
+        diagnose::log(format!("rollback result: restored={restored} style={style} ex_style={ex_style} parent={parent} positioned={positioned} topmost_cleared={topmost_cleared} alpha={alpha}"));
     }
     log_window_transition("rollback end", hwnd, Some(old.parent));
     restored
@@ -464,13 +522,7 @@ pub fn reset_layered_surface(hwnd: HWND) -> bool {
             if GetWindowRect(hwnd, &mut rect).is_err() {
                 return false;
             }
-            let old = WindowSnapshot {
-                parent,
-                style: GetWindowLongW(hwnd, GWL_STYLE),
-                ex_style: GetWindowLongW(hwnd, GWL_EXSTYLE),
-                rect,
-                visible: IsWindowVisible(hwnd).as_bool(),
-            };
+            let old = WindowSnapshot::capture(hwnd, parent, rect);
             let mut point = POINT { x: rect.left, y: rect.top };
             if !ScreenToClient(parent, &mut point).as_bool() {
                 return false;
@@ -502,13 +554,7 @@ pub fn reset_layered_surface(hwnd: HWND) -> bool {
         if GetWindowRect(hwnd, &mut rect).is_err() {
             return false;
         }
-        let old = WindowSnapshot {
-            parent: GetParent(hwnd).unwrap_or_default(),
-            style: GetWindowLongW(hwnd, GWL_STYLE),
-            ex_style: GetWindowLongW(hwnd, GWL_EXSTYLE),
-            rect,
-            visible: IsWindowVisible(hwnd).as_bool(),
-        };
+        let old = WindowSnapshot::capture(hwnd, parent, rect);
         let without_layered = old.ex_style & !(WS_EX_LAYERED.0 as i32);
         let position = || {
             SetWindowPos(
@@ -589,13 +635,7 @@ fn set_window_mode_inner(
         let old_parent = GetParent(hwnd).unwrap_or_default();
         let new_parent = parent.unwrap_or_default();
         let parent_changed = old_parent != new_parent;
-        let old = WindowSnapshot {
-            parent: old_parent,
-            style: GetWindowLongW(hwnd, GWL_STYLE),
-            ex_style: GetWindowLongW(hwnd, GWL_EXSTYLE),
-            rect,
-            visible: IsWindowVisible(hwnd).as_bool(),
-        };
+        let old = WindowSnapshot::capture(hwnd, old_parent, rect);
 
         let (style, ex_style, insert_after) = if parent.is_some() {
             (
@@ -755,24 +795,6 @@ fn set_window_mode_inner(
             let _ = restore_window(hwnd, old);
             return false;
         }
-        if set_constant_alpha
-            && parent.is_none()
-            && SetLayeredWindowAttributes(
-                hwnd,
-                windows::Win32::Foundation::COLORREF(0),
-                255,
-                LWA_ALPHA,
-            )
-            .is_err()
-        {
-            diagnose::log(format!(
-                "set_window_mode: SetLayeredWindowAttributes failed: {}",
-                std::io::Error::last_os_error()
-            ));
-            let _ = restore_window(hwnd, old);
-            return false;
-        }
-
         let positioned = SetWindowPos(
             hwnd,
             insert_after,
@@ -806,6 +828,24 @@ fn set_window_mode_inner(
             let _ = restore_window(hwnd, old);
             return false;
         }
+        // Keep this last so a later placement failure cannot leave constant-alpha state behind.
+        if set_constant_alpha
+            && parent.is_none()
+            && SetLayeredWindowAttributes(
+                hwnd,
+                windows::Win32::Foundation::COLORREF(0),
+                255,
+                LWA_ALPHA,
+            )
+            .is_err()
+        {
+            diagnose::log(format!(
+                "set_window_mode: SetLayeredWindowAttributes failed: {}",
+                std::io::Error::last_os_error()
+            ));
+            let _ = restore_window(hwnd, old);
+            return false;
+        }
         log_window_transition("mode change complete", hwnd, parent);
         true
     }
@@ -827,6 +867,44 @@ pub fn position_window(hwnd: HWND, _parent: Option<HWND>, position: WindowPositi
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
         )
         .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod layered_alpha_tests {
+    use super::*;
+
+    fn snapshot(layered_attributes: Option<LayeredAttributes>) -> WindowSnapshot {
+        WindowSnapshot {
+            parent: HWND::default(),
+            style: WS_POPUP_STYLE as i32,
+            ex_style: WS_EX_LAYERED.0 as i32,
+            rect: RECT::default(),
+            visible: false,
+            layered_attributes,
+        }
+    }
+
+    #[test]
+    fn rollback_leaves_per_pixel_popup_without_constant_alpha() {
+        assert!(snapshot(None).restore_alpha(|attributes| {
+            panic!("per-pixel rollback wrote layered attributes: {attributes:?}");
+        }));
+    }
+
+    #[test]
+    fn rollback_restores_original_layered_attributes() {
+        let mut restored = None;
+        let previous = LayeredAttributes {
+            color_key: windows::Win32::Foundation::COLORREF(0x00332211),
+            alpha: 96,
+            flags: LWA_ALPHA | LWA_COLORKEY,
+        };
+        assert!(snapshot(Some(previous)).restore_alpha(|attributes| {
+            restored = Some(attributes);
+            true
+        }));
+        assert_eq!(restored, Some(previous));
     }
 }
 

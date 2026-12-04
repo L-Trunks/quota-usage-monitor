@@ -42,15 +42,28 @@ pub fn log(message: impl AsRef<str>) {
         return;
     };
 
+    if let Ok(mut file) = state.file.lock() {
+        write_line(&mut file, message.as_ref());
+    }
+}
+
+// Normal startup keeps verbose diagnostics off. Persist only recovery events.
+pub fn recovery(message: impl AsRef<str>) {
+    if is_enabled() { return log(message); }
+    let path = std::env::temp_dir().join("quota-usage.log");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        write_line(&mut file, message.as_ref());
+    }
+}
+
+fn write_line(file: &mut File, message: &str) {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
 
-    if let Ok(mut file) = state.file.lock() {
-        let _ = writeln!(file, "[{timestamp}] {}", message.as_ref());
-        let _ = file.flush();
-    }
+    let _ = writeln!(file, "[{timestamp}] {message}");
+    let _ = file.flush();
 }
 
 pub fn log_error(context: &str, error: impl std::fmt::Display) {

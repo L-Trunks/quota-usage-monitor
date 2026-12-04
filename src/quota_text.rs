@@ -65,15 +65,45 @@ fn percentage_cells(text: &str) -> Option<String> {
     Some(format!("{digits:>3}%"))
 }
 
-fn text(hdc: HDC, value: &str, mut rect: RECT, flags: DRAW_TEXT_FORMAT) {
+pub(crate) unsafe fn with_font<T>(
+    hdc: HDC,
+    font: HFONT,
+    draw: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if font.is_invalid() {
+        return None;
+    }
+    let old = SelectObject(hdc, font);
+    if old.is_invalid() {
+        native_interop::release_paint_object(font);
+        return None;
+    }
+    let result = draw();
+    let restored = !SelectObject(hdc, old).is_invalid();
+    if !restored {
+        let _ = SelectObject(hdc, GetStockObject(SYSTEM_FONT));
+    }
+    let deleted = native_interop::release_paint_object(font);
+    if restored && deleted { result } else { None }
+}
+
+pub(crate) unsafe fn set_color(hdc: HDC, color: &Color) -> Option<()> {
+    (SetTextColor(hdc, COLORREF(color.to_colorref())).0 != u32::MAX).then_some(())
+}
+
+fn text(hdc: HDC, value: &str, mut rect: RECT, flags: DRAW_TEXT_FORMAT) -> Option<()> {
+    if value.is_empty() {
+        return Some(());
+    }
     let mut wide: Vec<u16> = value.encode_utf16().collect();
     unsafe {
-        let _ = DrawTextW(
+        (DrawTextW(
             hdc,
             &mut wide,
             &mut rect,
             flags | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
+        ) != 0)
+            .then_some(())
     }
 }
 
@@ -93,7 +123,7 @@ pub fn draw(
     show_percentage: bool,
     show_reset_time: bool,
     scale: impl Fn(i32) -> i32,
-) {
+) -> Option<()> {
     let (percentage, reset) = parts(value);
     let rect = RECT {
         left: x,
@@ -101,8 +131,8 @@ pub fn draw(
         right: x + scale(percent_width(font_px)),
         bottom: y + height,
     };
-    unsafe {
-        let _ = SetTextColor(hdc, COLORREF(primary.to_colorref()));
+    if show_percentage {
+        unsafe { set_color(hdc, primary)? };
     }
     if !show_percentage {
         // The reset column moves to the start; hidden values reserve no cells.
@@ -129,7 +159,7 @@ pub fn draw(
                     ..rect
                 },
                 DT_CENTER,
-            );
+            )?;
         }
     } else {
         // Connection failures use a single-character status marker. Center it
@@ -145,10 +175,10 @@ pub fn draw(
             } else {
                 DT_RIGHT
             },
-        );
+        )?;
     }
     if reset.is_empty() || !show_reset_time {
-        return;
+        return Some(());
     }
 
     let reset_x = x + if show_percentage {
@@ -157,21 +187,19 @@ pub fn draw(
         0
     };
     unsafe {
-        let font = create_reset_font(scale(font_px));
-        let old_font = SelectObject(hdc, font);
-        let _ = SetTextColor(hdc, COLORREF(secondary.to_colorref()));
-        text(
-            hdc,
-            reset,
-            RECT {
-                left: reset_x,
-                right: x + width,
-                ..rect
-            },
-            DT_LEFT,
-        );
-        SelectObject(hdc, old_font);
-        let _ = DeleteObject(font);
+        with_font(hdc, create_reset_font(scale(font_px)), || {
+            set_color(hdc, secondary)?;
+            text(
+                hdc,
+                reset,
+                RECT {
+                    left: reset_x,
+                    right: x + width,
+                    ..rect
+                },
+                DT_LEFT,
+            )
+        })
     }
 }
 

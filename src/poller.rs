@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use std::os::windows::process::CommandExt;
@@ -233,25 +233,113 @@ pub fn poll_provider(id: usize) -> Result<UsageData, PollError> {
     }
 }
 
-/// Whether Claude Code CLI credentials are available from a supported source.
-/// Claude Desktop authentication is intentionally not treated as CLI access.
-pub fn claude_code_credentials_available() -> bool {
-    read_first_credentials().is_some()
+pub struct CredentialProbeReport {
+    pub availability: ProviderAvailability,
+    pub claude_known: bool,
 }
 
-/// Check each provider's local credential sources without making network calls.
-pub fn provider_availability() -> ProviderAvailability {
-    ProviderAvailability {
-        claude_code_available: claude_code_credentials_available(),
-        codex_available: read_codex_credentials().is_some(),
-        antigravity_available: read_antigravity_credentials().is_some(),
-        opencode_available: read_opencode_credentials().is_some(),
-        cursor_available: read_cursor_session_cookie().is_some(),
-        grok_available: grok_auth_path()
-            .and_then(|path| read_grok_session(&path))
-            .is_some(),
-        copilot_available: !copilot_token_candidates().is_empty(),
+/// Check local credential sources without contacting provider endpoints.
+pub fn provider_availability(deadline: Instant) -> Result<CredentialProbeReport, &'static str> {
+    fn check<T>(deadline: Instant, probe: impl FnOnce() -> T) -> Result<T, &'static str> {
+        remaining_probe_time(deadline)?;
+        let result = probe();
+        remaining_probe_time(deadline)?;
+        Ok(result)
     }
+
+    let mut availability = ProviderAvailability {
+        codex_available: check(deadline, read_codex_credentials)?.is_some(),
+        antigravity_available: check(deadline, read_antigravity_credentials)?.is_some(),
+        opencode_available: check(deadline, read_opencode_credentials)?.is_some(),
+        cursor_available: check(deadline, read_cursor_session_cookie)?.is_some(),
+        grok_available: check(deadline, || grok_auth_path().and_then(|path| read_grok_session(&path)))?
+            .is_some(),
+        copilot_available: !check(deadline, copilot_token_candidates)?.is_empty(),
+        claude_code_available: false,
+    };
+    let claude_known = match claude_code_credentials_available(deadline) {
+        Ok(available) => {
+            availability.claude_code_available = available;
+            true
+        }
+        Err(error) => {
+            remaining_probe_time(deadline)?;
+            diagnose::log(error);
+            false
+        }
+    };
+    remaining_probe_time(deadline)?;
+    Ok(CredentialProbeReport { availability, claude_known })
+}
+
+fn remaining_probe_time(deadline: Instant) -> Result<Duration, &'static str> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        Err("credential probe timed out")
+    } else {
+        Ok(remaining)
+    }
+}
+
+fn claude_code_credentials_available(deadline: Instant) -> Result<bool, &'static str> {
+    remaining_probe_time(deadline)?;
+    let windows_available = read_windows_credentials().is_some();
+    remaining_probe_time(deadline)?;
+    if windows_available {
+        return Ok(true);
+    }
+    let Some(output) = run_credential_probe_wsl(wsl_distros_command(), deadline)? else {
+        return Ok(false);
+    };
+    if !output.status.success() {
+        return Err("unable to enumerate WSL distros for credential probe");
+    }
+    let mut failed = false;
+    for distro in parse_wsl_distros(&output.stdout) {
+        let command = wsl_credentials_command(
+            &distro,
+            "if [ ! -f ~/.claude/.credentials.json ]; then exit 42; fi; exec cat ~/.claude/.credentials.json",
+        );
+        let output = run_credential_probe_wsl(command, deadline)?
+            .ok_or("WSL became unavailable during credential probe")?;
+        if output.status.success() {
+            if parse_wsl_credentials_output(&distro, output).is_some() {
+                return Ok(true);
+            }
+        } else if output.status.code() != Some(42) {
+            failed = true;
+        }
+    }
+    if failed { Err("unable to read credentials from a WSL distro") } else { Ok(false) }
+}
+
+fn run_credential_probe_wsl(
+    mut command: Command,
+    deadline: Instant,
+) -> Result<Option<std::process::Output>, &'static str> {
+    remaining_probe_time(deadline)?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("unable to start WSL credential probe"),
+    };
+    let result = loop {
+        let remaining = match remaining_probe_time(deadline) {
+            Ok(remaining) => remaining,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => break child.wait_with_output().map_err(|_| "unable to read WSL credential probe output"),
+            Ok(None) => std::thread::sleep(remaining.min(Duration::from_millis(100))),
+            Err(_) => return Err("unable to wait for WSL credential probe"),
+        }
+    };
+    remaining_probe_time(deadline)?;
+    result.map(Some)
 }
 
 fn poll_claude_code() -> Result<UsageData, PollError> {
@@ -2532,21 +2620,24 @@ fn read_windows_generic_credential(target: &str) -> Option<String> {
     result
 }
 
+fn wsl_credentials_command(distro: &str, script: &str) -> Command {
+    let mut command = Command::new("wsl.exe");
+    command.args(["-d", distro, "--", "sh", "-lc", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
 fn read_wsl_credentials(distro: &str) -> Option<Credentials> {
     let output = run_with_timeout(
-        Command::new("wsl.exe")
-            .arg("-d")
-            .arg(distro)
-            .arg("--")
-            .arg("sh")
-            .arg("-lc")
-            .arg("cat ~/.claude/.credentials.json")
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null()),
+        &mut wsl_credentials_command(distro, "cat ~/.claude/.credentials.json"),
         Duration::from_secs(5),
     )?;
+    parse_wsl_credentials_output(distro, output)
+}
 
+fn parse_wsl_credentials_output(distro: &str, output: std::process::Output) -> Option<Credentials> {
     if !output.status.success() {
         diagnose::log(format!(
             "WSL credentials probe failed for distro {distro} with status {}",
@@ -2608,15 +2699,17 @@ fn read_next_credentials_after(source: &CredentialSource) -> Option<Credentials>
     None
 }
 
+fn wsl_distros_command() -> Command {
+    let mut command = Command::new("wsl.exe");
+    command.args(["-l", "-q"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
 fn list_wsl_distros() -> Vec<String> {
-    let output = match run_with_timeout(
-        Command::new("wsl.exe")
-            .args(["-l", "-q"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null()),
-        Duration::from_secs(5),
-    ) {
+    let output = match run_with_timeout(&mut wsl_distros_command(), Duration::from_secs(5)) {
         Some(output) if output.status.success() => output,
         _ => {
             diagnose::log("unable to enumerate WSL distros");
@@ -2624,8 +2717,11 @@ fn list_wsl_distros() -> Vec<String> {
         }
     };
 
-    let stdout = decode_wsl_text(&output.stdout);
-    stdout
+    parse_wsl_distros(&output.stdout)
+}
+
+fn parse_wsl_distros(bytes: &[u8]) -> Vec<String> {
+    decode_wsl_text(bytes)
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())

@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, WaitForSingleObject,
 };
@@ -99,6 +100,7 @@ struct AppState {
     copilot_weekly_percent: f64,
     copilot_weekly_text: String,
     provider_availability: poller::ProviderAvailability,
+    initial_credential_probe_pending: bool,
     #[cfg(debug_assertions)]
     development_overrides: [DevelopmentOverride; 7],
     show_claude_code: bool,
@@ -123,6 +125,7 @@ struct AppState {
     monitor: provider_poll::Monitor,
     recovery_watch: Option<recovery_events::Watch>,
     recovery_debounce: recovery_events::Debounce,
+    visual_recovery: VisualRecovery,
     has_poll_result: bool,
     update_status: UpdateStatus,
     last_update_check_unix: Option<u64>,
@@ -241,6 +244,9 @@ const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
 const WM_APP_TASKBAR_CREATED: u32 = WM_APP + 4;
 const WATCHDOG_TASKBAR_REFRESH_WPARAM: usize = 1;
 const WM_APP_MONITOR_REFRESH: u32 = WM_APP + 5;
+const WM_APP_CREDENTIAL_PROBE_COMPLETE: u32 = WM_APP + 7;
+const TIMER_CREDENTIAL_PROBE: usize = 9;
+const CREDENTIAL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
 
 /// How often the watchdog thread polls for an explorer.exe restart (which
@@ -252,33 +258,71 @@ static MONITOR_TRANSITION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static PENDING_MONITOR_REFRESH: AtomicBool = AtomicBool::new(false);
 static PENDING_SETTING_CHANGE: AtomicBool = AtomicBool::new(false);
 static PENDING_TASKBAR_REFRESH: AtomicBool = AtomicBool::new(false);
-/// Watchdog stale-attachment sightings since the last healthy check. Monitor
-/// and topology queries can flap once while the shell is settling (seen
-/// around Task View) even though the live parent still matches; only a
-/// repeated mismatch triggers a refresh, because ripping a healthy child out
-/// of the taskbar over one transient can poison the surface.
-static WATCHDOG_STALE_SIGHTINGS: AtomicU32 = AtomicU32::new(0);
 static RESTART_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static UNINSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static EXIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-/// Consecutive UpdateLayeredWindow failures since the last successful render.
-static LAYERED_RENDER_FAILURES: AtomicU32 = AtomicU32::new(0);
-/// Log persistent render failures periodically without restarting the app.
-const LAYERED_RENDER_FAILURE_LOG_INTERVAL: u32 = 3;
-
-fn note_layered_render_succeeded() {
-    LAYERED_RENDER_FAILURES.store(0, Ordering::Relaxed);
+#[derive(Default)]
+struct VisualRecovery {
+    failures: u8,
+    attempts: u8,
+    // Shell/session changes and failed candidates still need repair after a good old frame.
+    pending: Option<(Instant, bool)>,
 }
 
-/// Keep the app alive when layered rendering fails; report every few retries.
-fn note_layered_render_failed() {
-    let failures = LAYERED_RENDER_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
-    if failures >= LAYERED_RENDER_FAILURE_LOG_INTERVAL {
-        diagnose::log(format!(
-            "widget surface still failing after {failures} consecutive renders; keeping process alive"
-        ));
-        LAYERED_RENDER_FAILURES.store(0, Ordering::Relaxed);
+impl VisualRecovery {
+    fn frame(&mut self, ok: bool, now: Instant) -> bool {
+        if ok {
+            self.failures = 0;
+            if matches!(self.pending, Some((_, false))) { self.pending = None; }
+            return false;
+        }
+        self.failures = self.failures.saturating_add(1);
+        self.failures >= 3 && self.schedule(now, false)
     }
+
+    fn schedule(&mut self, deadline: Instant, forced: bool) -> bool {
+        if let Some((_, old_forced)) = &mut self.pending {
+            *old_forced |= forced;
+            return false;
+        }
+        self.pending = Some((deadline, forced));
+        true
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        if self.pending.is_some_and(|(deadline, _)| deadline <= now) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn candidate_failed(&mut self, now: Instant) {
+        let seconds = (1u64 << self.attempts).min(30);
+        self.attempts = (self.attempts + 1).min(5);
+        self.pending = Some((now + Duration::from_secs(seconds), true));
+    }
+
+    fn candidate_succeeded(&mut self) { *self = Self::default(); }
+}
+
+#[derive(Default)]
+struct WatchdogRetry(Option<(isize, TaskbarWatchdogAction, Instant)>);
+
+impl WatchdogRetry {
+    fn ready(&self, hwnd: isize, action: TaskbarWatchdogAction, now: Instant) -> bool {
+        !self.0.is_some_and(|(old, kind, deadline)| old == hwnd && kind == action && now < deadline)
+    }
+
+    fn posted(&mut self, hwnd: isize, action: TaskbarWatchdogAction, now: Instant, delivered: bool) {
+        self.0 = Some((hwnd, action, now + Duration::from_secs(if delivered { 30 } else { 4 })));
+    }
+}
+
+fn clear_mouse_capture(dragging: &mut bool, pressed: &mut bool) {
+    *dragging = false;
+    *pressed = false;
 }
 
 #[repr(C)]
@@ -353,15 +397,12 @@ fn refresh_dpi() {
 const ENV_RELAUNCH: &str = "QUOTA_USAGE_RELAUNCH";
 const LEGACY_ENV_RELAUNCH: &str = "CODEX_USAGE_RELAUNCH";
 
-/// Detect explorer.exe restarts and recover from them.
-///
-/// Once Explorer destroys the taskbar, the embedded child window may also be
-/// destroyed and its UI message loop can stop. This independent thread repairs
-/// stale live attachments in-process and relaunches only when the widget HWND is
-/// gone.
+/// The independent controller survives Explorer destroying the embedded visual.
+/// Deliver a bounded-rate repair request until the new attachment is healthy.
 fn spawn_taskbar_watchdog() {
     std::thread::spawn(move || {
-      let mut requested_visual = None;
+      let mut retry = WatchdogRetry::default();
+      let mut stale_visual = None;
       loop {
         std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
         if EXIT_IN_PROGRESS.load(Ordering::Acquire) { break; }
@@ -372,6 +413,8 @@ fn spawn_taskbar_watchdog() {
             continue;
         };
         if !snapshot.embedded {
+            stale_visual = None;
+            retry = WatchdogRetry::default();
             continue;
         }
         let taskbars = native_interop::find_taskbars();
@@ -393,40 +436,21 @@ fn spawn_taskbar_watchdog() {
                 taskbars.len(),
             ));
         }
-        match action {
-            TaskbarWatchdogAction::Ignore => {
-                WATCHDOG_STALE_SIGHTINGS.store(0, Ordering::Relaxed);
-                requested_visual = None;
-            }
-            TaskbarWatchdogAction::Refresh => {
-                let sightings = WATCHDOG_STALE_SIGHTINGS.fetch_add(1, Ordering::Relaxed) + 1;
-                if sightings < 2 {
-                    diagnose::log("watchdog: stale attachment sighted once; waiting to confirm");
-                } else {
-                    if requested_visual == Some(snapshot.hwnd.0 as isize) { continue; }
-                    WATCHDOG_STALE_SIGHTINGS.store(1, Ordering::Relaxed);
-                    diagnose::log(
-                        "watchdog: live widget attachment is stale; requesting in-process refresh",
-                    );
-                    unsafe {
-                        let _ = PostMessageW(
-                            snapshot.controller,
-                            WM_APP_TASKBAR_CREATED,
-                            WPARAM(WATCHDOG_TASKBAR_REFRESH_WPARAM),
-                            LPARAM(snapshot.hwnd.0 as isize),
-                        );
-                    }
-                    requested_visual = Some(snapshot.hwnd.0 as isize);
-                }
-            }
-            TaskbarWatchdogAction::Relaunch => {
-                if requested_visual == Some(snapshot.hwnd.0 as isize) { continue; }
-                unsafe {
-                    let _ = PostMessageW(snapshot.controller, WM_APP_TASKBAR_CREATED,
-                        WPARAM(WATCHDOG_TASKBAR_REFRESH_WPARAM), LPARAM(snapshot.hwnd.0 as isize));
-                }
-                requested_visual = Some(snapshot.hwnd.0 as isize);
-            }
+        let visual = snapshot.hwnd.0 as isize;
+        if action == TaskbarWatchdogAction::Ignore {
+            stale_visual = None;
+            retry = WatchdogRetry::default();
+            continue;
+        }
+        if action == TaskbarWatchdogAction::Refresh && stale_visual.replace(visual) != Some(visual) {
+            continue;
+        }
+        let now = Instant::now();
+        if retry.ready(visual, action, now) {
+            let posted = unsafe { PostMessageW(snapshot.controller, WM_APP_TASKBAR_CREATED,
+                WPARAM(WATCHDOG_TASKBAR_REFRESH_WPARAM), LPARAM(visual)) };
+            retry.posted(visual, action, now, posted.is_ok());
+            diagnose::recovery(format!("watchdog {action:?} hwnd={visual:#x} post={posted:?}"));
         }
       }
     });
@@ -484,7 +508,7 @@ fn watchdog_attachment_matches(
 enum TaskbarWatchdogAction {
     Ignore,
     Refresh,
-    Relaunch,
+    Replace,
 }
 
 fn taskbar_watchdog_action(
@@ -496,7 +520,7 @@ fn taskbar_watchdog_action(
     if transition_in_progress || !embedded {
         TaskbarWatchdogAction::Ignore
     } else if !widget_alive {
-        TaskbarWatchdogAction::Relaunch
+        TaskbarWatchdogAction::Replace
     } else if current_attachment_matches {
         TaskbarWatchdogAction::Ignore
     } else {
@@ -985,7 +1009,7 @@ fn default_show_usage_window() -> bool {
     true
 }
 
-fn load_settings(claude_code_available: bool) -> SettingsFile {
+fn load_settings() -> SettingsFile {
     let current_path = settings_path();
     let legacy_paths = legacy_settings_paths();
     let (settings, migrated) = load_settings_from_paths(
@@ -995,32 +1019,11 @@ fn load_settings(claude_code_available: bool) -> SettingsFile {
     )
         .unwrap_or_else(|| (SettingsFile::default(), false));
     let settings = normalize_settings(settings);
-    let (settings, claude_auto_disabled) =
-        apply_claude_code_availability(settings, claude_code_available);
-    if migrated || claude_auto_disabled {
+    if migrated {
         save_settings(&settings);
-        if migrated {
-            diagnose::log(format!("migrated legacy settings to {}", current_path.display()));
-        }
-        if claude_auto_disabled {
-            diagnose::log(
-                "disabled Claude Code monitoring because no CLI credentials are available",
-            );
-        }
+        diagnose::log(format!("migrated legacy settings to {}", current_path.display()));
     }
     settings
-}
-
-fn apply_claude_code_availability(
-    mut settings: SettingsFile,
-    claude_code_available: bool,
-) -> (SettingsFile, bool) {
-    let disabled = settings.show_claude_code && !claude_code_available;
-    if disabled {
-        settings.show_claude_code = false;
-        settings = normalize_settings(settings);
-    }
-    (settings, disabled)
 }
 
 fn load_settings_from_paths(
@@ -1044,26 +1047,25 @@ fn load_settings_from_paths(
         })
 }
 
-fn disable_unavailable_startup_providers(
-    settings: &mut SettingsFile,
+fn startup_provider_selection(
+    enabled: [bool; 7],
     availability: poller::ProviderAvailability,
-) -> bool {
-    let mut changed = false;
-    for (enabled, available) in [
-        (&mut settings.show_claude_code, availability.claude_code_available),
-        (&mut settings.show_codex, availability.codex_available),
-        (&mut settings.show_antigravity, availability.antigravity_available),
-        (&mut settings.show_opencode, availability.opencode_available),
-        (&mut settings.show_cursor, availability.cursor_available),
-        (&mut settings.show_grok, availability.grok_available),
-        (&mut settings.show_copilot, availability.copilot_available),
-    ] {
-        if *enabled && !available {
-            *enabled = false;
-            changed = true;
-        }
-    }
-    changed
+    claude_known: bool,
+) -> [bool; 7] {
+    let [claude, codex, antigravity, opencode, cursor, grok, copilot] = enabled;
+    // Preserve the default Codex selection for a legacy Claude-only setup.
+    let claude_missing = claude_known && !availability.claude_code_available;
+    let fallback_to_codex = enabled == [true, false, false, false, false, false, false]
+        && claude_missing;
+    [
+        claude && !claude_missing,
+        (codex || fallback_to_codex) && availability.codex_available,
+        antigravity && availability.antigravity_available,
+        opencode && availability.opencode_available,
+        cursor && availability.cursor_available,
+        grok && availability.grok_available,
+        copilot && availability.copilot_available,
+    ]
 }
 
 fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
@@ -3046,7 +3048,7 @@ fn set_collapse_hover(hwnd: HWND, hovered: bool) {
         };
         let _ = unsafe { TrackMouseEvent(&mut track) };
     }
-    render_layered_to(None);
+    render_live_surface();
 }
 
 fn cursor_is_on_drag_handle(hwnd: HWND) -> bool {
@@ -3418,11 +3420,7 @@ pub fn run() {
             diagnose::log("RegisterClassExW returned 0");
         }
 
-        let provider_availability = poller::provider_availability();
-        let mut settings = load_settings(provider_availability.claude_code_available);
-        if disable_unavailable_startup_providers(&mut settings, provider_availability) {
-            save_settings(&settings);
-        }
+        let mut settings = load_settings();
         let startup_monitors = native_interop::find_monitors();
         let startup_taskbars = native_interop::find_taskbars();
         let startup_legacy_taskbar_devices: Vec<_> = startup_taskbars
@@ -3541,7 +3539,8 @@ pub fn run() {
                 copilot_session_text: "--".to_string(),
                 copilot_weekly_percent: 0.0,
                 copilot_weekly_text: "--".to_string(),
-                provider_availability,
+                provider_availability: poller::ProviderAvailability::default(),
+                initial_credential_probe_pending: true,
                 #[cfg(debug_assertions)]
                 development_overrides: [DevelopmentOverride::default(); 7],
                 show_claude_code: settings.show_claude_code,
@@ -3561,18 +3560,7 @@ pub fn run() {
                 data: None,
                 poll_interval_ms: settings.poll_interval_ms,
                 adaptive_refresh: settings.adaptive_refresh,
-                monitor: provider_poll::Monitor::new(
-                    [
-                        settings.show_claude_code,
-                        settings.show_codex,
-                        settings.show_antigravity,
-                        settings.show_opencode,
-                        settings.show_cursor,
-                        settings.show_grok,
-                        settings.show_copilot,
-                    ],
-                    Instant::now(),
-                ),
+                monitor: provider_poll::Monitor::new([false; 7], Instant::now()),
                 recovery_watch: Some(recovery_events::Watch::register(hwnd)),
                 recovery_debounce: recovery_events::Debounce::default(),
                 has_poll_result: false,
@@ -3588,6 +3576,7 @@ pub fn run() {
                 tray_offset: settings.tray_offset,
                 anchor_left: settings.anchor_left,
                 dragging: false,
+                visual_recovery: VisualRecovery::default(),
                 drag_start_mouse_x: 0,
                 drag_start_client_x: 0,
                 drag_start_offset: 0,
@@ -3665,11 +3654,12 @@ pub fn run() {
         // runs on a dedicated thread, NOT a window timer: once explorer destroys
         // the taskbar, our embedded child window stops receiving all messages
         // (WM_TIMER included), so a timer would never fire again.
+        if let Err(err) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+            diagnose::recovery(format!("unable to register session unlock notifications: {err}"));
+        }
         spawn_taskbar_watchdog();
 
-        // Initial poll
-        let send_hwnd = SendHwnd::from_hwnd(hwnd);
-        request_poll(send_hwnd, false);
+        request_settings_availability(true);
 
         schedule_auto_update_check(hwnd);
         begin_update_check(hwnd, false);
@@ -3845,12 +3835,67 @@ fn update_quota_tooltips() {
 fn render_layered() {
     refresh_dpi();
     update_quota_tooltips();
-    let _ = render_layered_to(None);
+    render_live_surface();
+}
+
+fn render_live_surface() {
+    let frame = render_layered_to(None);
+    let request = {
+        let mut state = lock_state();
+        state.as_mut().and_then(|s| s.visual_recovery.frame(frame.is_ok(), Instant::now()).then_some(s.hwnd.to_hwnd()))
+    };
+    if let (Some(controller), Err(reason)) = (request, frame) {
+        diagnose::recovery(format!("three consecutive frame failures; scheduling visual replacement: {reason}"));
+        arm_visual_recovery(controller);
+    }
+}
+
+struct PaintBitmap {
+    dc: HDC,
+    bitmap: HBITMAP,
+}
+
+impl PaintBitmap {
+    unsafe fn new(hdc: HDC, create: impl FnOnce(HDC) -> HBITMAP) -> Option<Self> {
+        let dc = CreateCompatibleDC(hdc);
+        if dc.is_invalid() {
+            return None;
+        }
+        let surface = Self { dc, bitmap: create(dc) };
+        if surface.bitmap.is_invalid() || SelectObject(dc, surface.bitmap).is_invalid() {
+            return None;
+        }
+        Some(surface)
+    }
+}
+
+impl Drop for PaintBitmap {
+    fn drop(&mut self) {
+        unsafe {
+            // Release the private DC's selection before deleting the bitmap.
+            let _ = DeleteDC(self.dc);
+            if !self.bitmap.is_invalid() {
+                native_interop::release_paint_object(self.bitmap);
+            }
+            native_interop::retry_paint_cleanup();
+        }
+    }
+}
+
+fn finish_layered_frame(
+    painted: bool,
+    flush: impl FnOnce() -> bool,
+    submit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let flushed = flush();
+    if !painted { return Err("GDI paint failed".into()); }
+    if !flushed { return Err("GdiFlush failed".into()); }
+    submit()
 }
 
 // A candidate must submit pixels successfully before it becomes the live visual.
-// Do not update tooltips or resolve the target HWND through STATE here.
-fn render_layered_to(target: Option<HWND>) -> bool {
+// Do not update tooltips or recovery state in this raw drawing path.
+fn render_layered_to(target: Option<HWND>) -> Result<(), String> {
     let (
         hwnd_val,
         is_dark,
@@ -3954,7 +3999,7 @@ fn render_layered_to(target: Option<HWND>) -> bool {
                 )
             }
             None => {
-                return false;
+                return Err("state unavailable".into());
             }
         }
     };
@@ -3962,13 +4007,23 @@ fn render_layered_to(target: Option<HWND>) -> bool {
     let hwnd = target.unwrap_or(hwnd_val.to_hwnd());
 
     let mut client_rect = RECT::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut client_rect);
+    if unsafe { GetClientRect(hwnd, &mut client_rect) }.is_err() {
+        return Err("GetClientRect failed".into());
     }
-    let width = client_rect.right - client_rect.left;
-    let height = client_rect.bottom - client_rect.top;
+    let (Some(width), Some(height)) = (
+        client_rect.right.checked_sub(client_rect.left),
+        client_rect.bottom.checked_sub(client_rect.top),
+    ) else {
+        return Err("client size overflow".into());
+    };
     if width <= 0 || height <= 0 {
-        return false;
+        return Err("empty client area".into());
+    }
+    let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
+        return Err("pixel count overflow".into());
+    };
+    if pixel_count > isize::MAX as usize / std::mem::size_of::<u32>() {
+        return Err("DIB too large".into());
     }
 
     let accent = custom_color(appearance.claude_accent, claude_accent_color());
@@ -3985,6 +4040,32 @@ fn render_layered_to(target: Option<HWND>) -> bool {
     let copilot_accent = custom_color(appearance.copilot_accent, copilot_accent_color());
 
     unsafe {
+        let Some(window_rect) = native_interop::get_window_rect_safe(hwnd) else {
+            return Err("GetWindowRect failed".into());
+        };
+        SetLastError(ERROR_SUCCESS);
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        if style == 0 && GetLastError() != ERROR_SUCCESS {
+            return Err("window style unavailable".into());
+        }
+        // Only child layered windows use a parent-client destination.
+        let parent = if style as u32 & WS_CHILD.0 != 0 {
+            let Ok(parent) = GetParent(hwnd) else {
+                return Err("child has no parent".into());
+            };
+            parent
+        } else {
+            HWND::default()
+        };
+        let pt_dst = if parent.0.is_null() {
+            POINT { x: window_rect.left, y: window_rect.top }
+        } else {
+            let Some(pt) = native_interop::screen_to_client(parent, window_rect.left, window_rect.top) else {
+                return Err("ScreenToClient failed".into());
+            };
+            pt
+        };
+
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -3998,31 +4079,23 @@ fn render_layered_to(target: Option<HWND>) -> bool {
             ..Default::default()
         };
 
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let mem_dc = CreateCompatibleDC(None);
-        let dib =
-            CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
-
-        if dib.is_invalid() || bits.is_null() {
-            if !dib.is_invalid() {
-                let _ = DeleteObject(dib);
-            }
-            let _ = DeleteDC(mem_dc);
-            return false;
-        }
-
-        let old_bmp = SelectObject(mem_dc, dib);
-        let cleanup = || {
-            let _ = SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(dib);
-            let _ = DeleteDC(mem_dc);
+        let mut bits = std::ptr::null_mut();
+        let Some(surface) = PaintBitmap::new(HDC::default(), |dc| {
+            CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default()
+        }) else {
+            return Err("could not create or select frame bitmap/DC".into());
         };
-        let pixel_count = (width * height) as usize;
+        if bits.is_null() {
+            return Err("DIB has no pixel storage".into());
+        }
+        let mem_dc = surface.dc;
+        let dib = surface.bitmap;
+        std::ptr::write_bytes(bits.cast::<u32>(), 0, pixel_count);
 
         // Render once with the actual taskbar background colour.
         // Using an opaque background lets us use CLEARTYPE_QUALITY for
         // sub-pixel font rendering that matches the rest of the OS.
-        paint_content(
+        let painted = paint_content(
             mem_dc,
             width,
             height,
@@ -4079,96 +4152,66 @@ fn render_layered_to(target: Option<HWND>) -> bool {
             &grok_accent,
             &copilot_accent,
             collapse.1,
-        );
-        if let Some(rect) = collapse_button_rect(client_rect, collapse.0, collapse.1) {
-            draw_collapse_button(mem_dc, rect, appearance.is_dark(is_dark), collapse.1, collapse.2, collapse.3);
-        }
-        // GDI drawing may still be queued when we read the DIB directly for
-        // alpha processing and pass it to UpdateLayeredWindow.
-        let gdi_flush_succeeded = GdiFlush().as_bool();
-
-        // System mode blends with the taskbar. High contrast modes use a solid
-        // backdrop, so text stays legible even over translucent wallpapers.
-        let bg_rgb = u32::from_be_bytes([0, bg_color.r, bg_color.g, bg_color.b]);
-        let bg_alpha = if appearance.palette == Palette::System {
-            1u32
-        } else {
-            255u32
-        };
-        let pixel_data = std::slice::from_raw_parts_mut(bits as *mut u32, pixel_count);
-        for px in pixel_data.iter_mut() {
-            let rgb = *px & 0x00FFFFFF;
-            if appearance.palette == Palette::HighContrastDark && rgb == HUD_CORNER_RGB {
-                *px = 0;
-            } else if rgb == bg_rgb {
-                *px = (bg_alpha << 24) | if bg_alpha == 1 { 0 } else { rgb };
-            } else {
-                *px = rgb | 0xFF000000;
+        )
+        .and_then(|()| {
+            if let Some(rect) = collapse_button_rect(client_rect, collapse.0, collapse.1) {
+                draw_collapse_button(mem_dc, rect, appearance.is_dark(is_dark), collapse.1, collapse.2, collapse.3)?;
             }
-        }
+            Some(())
+        });
+        // Flush before accessing DIB pixels, even when a paint step failed.
+        finish_layered_frame(painted.is_some(), || GdiFlush().as_bool(), || {
+            // System mode blends with the taskbar; high contrast uses a solid backdrop.
+            let bg_rgb = u32::from_be_bytes([0, bg_color.r, bg_color.g, bg_color.b]);
+            let bg_alpha = if appearance.palette == Palette::System { 1 } else { 255 };
+            for px in std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_count) {
+                let rgb = *px & 0x00FFFFFF;
+                if appearance.palette == Palette::HighContrastDark && rgb == HUD_CORNER_RGB {
+                    *px = 0;
+                } else if rgb == bg_rgb {
+                    *px = (bg_alpha << 24) | if bg_alpha == 1 { 0 } else { rgb };
+                } else {
+                    *px = rgb | 0xFF000000;
+                }
+            }
 
-        // Keep dimensions explicit; child layered windows use a parent-client
-        // destination and reject NULL here.
-        let Some(window_rect) = native_interop::get_window_rect_safe(hwnd) else {
-            diagnose::log("widget layered surface update skipped: unable to query window rect");
-            cleanup();
-            return false;
-        };
-        let parent = GetParent(hwnd).unwrap_or_default();
-        let pt_dst = native_interop::screen_to_client(parent, window_rect.left, window_rect.top)
-            .unwrap_or(POINT { x: window_rect.left, y: window_rect.top });
-        if diagnose::is_enabled() {
-            let selected_bitmap = GetCurrentObject(mem_dc, OBJ_BITMAP);
-            diagnose::log(format!(
-                "layered update inputs: hwnd={hwnd:?} parent={parent:?} screen_rect=({},{}-{},{}), parent_client_origin=({},{}), destination=pt_dst (parent client), size={}x{}, rows=session:{show_session_window} weekly:{show_weekly_window}, hdc_dst=None hdc_src={mem_dc:?} gdi_flush={gdi_flush_succeeded} selected_bitmap={selected_bitmap:?} dib={dib:?} bitmap_selected={} bitmap_type={} style={:#x} exstyle={:#x}",
-                window_rect.left,
-                window_rect.top,
-                window_rect.right,
-                window_rect.bottom,
-                pt_dst.x,
-                pt_dst.y,
-                width,
-                height,
-                selected_bitmap.0 == dib.0,
-                GetObjectType(selected_bitmap),
-                GetWindowLongW(hwnd, GWL_STYLE),
-                GetWindowLongW(hwnd, GWL_EXSTYLE),
-            ));
-        }
-        let pt_src = POINT { x: 0, y: 0 };
-        let sz = SIZE {
-            cx: width,
-            cy: height,
-        };
-        let blend = BLENDFUNCTION {
-            BlendOp: 0, // AC_SRC_OVER
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: 1, // AC_SRC_ALPHA
-        };
-
-        let rendered = UpdateLayeredWindow(
-            hwnd,
-            None,
-            Some(&pt_dst),
-            Some(&sz),
-            mem_dc,
-            Some(&pt_src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-        let succeeded = rendered.is_ok();
-        if let Err(error) = rendered {
-            diagnose::log_error("widget layered surface update failed; retaining window", error);
-            note_layered_render_failed();
-        } else {
-            note_layered_render_succeeded();
-        }
-
-        // Cleanup
-        cleanup();
-        succeeded
+            if diagnose::is_enabled() {
+                let selected_bitmap = GetCurrentObject(mem_dc, OBJ_BITMAP);
+                diagnose::log(format!(
+                    "layered update inputs: hwnd={hwnd:?} parent={parent:?} screen_rect=({},{}-{},{}), destination=({},{}), size={}x{}, rows=session:{show_session_window} weekly:{show_weekly_window}, hdc_dst=None hdc_src={mem_dc:?} selected_bitmap={selected_bitmap:?} dib={dib:?} bitmap_selected={} bitmap_type={} style={style:#x} exstyle={:#x}",
+                    window_rect.left,
+                    window_rect.top,
+                    window_rect.right,
+                    window_rect.bottom,
+                    pt_dst.x,
+                    pt_dst.y,
+                    width,
+                    height,
+                    selected_bitmap.0 == dib.0,
+                    GetObjectType(selected_bitmap),
+                    GetWindowLongW(hwnd, GWL_EXSTYLE),
+                ));
+            }
+            let pt_src = POINT { x: 0, y: 0 };
+            let sz = SIZE { cx: width, cy: height };
+            let blend = BLENDFUNCTION {
+                BlendOp: 0, // AC_SRC_OVER
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: 1, // AC_SRC_ALPHA
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&pt_dst),
+                Some(&sz),
+                mem_dc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            ).map_err(|error| format!("UpdateLayeredWindow hwnd={hwnd:?} size={width}x{height}: {error}"))
+        })
     }
 }
 
@@ -4185,15 +4228,36 @@ struct WidgetProvider<'a> {
     accent: &'a Color,
 }
 
-unsafe fn draw_collapse_button(dc: HDC, rect: RECT, dark: bool, collapsed: bool, hovered: bool, used: f64) {
+unsafe fn with_gdi_object<H: Copy + Into<HGDIOBJ>, T>(
+    object: H,
+    draw: impl FnOnce(H) -> Option<T>,
+) -> Option<T> {
+    let handle = object.into();
+    if handle.is_invalid() {
+        return None;
+    }
+    let result = draw(object);
+    if native_interop::release_paint_object(handle) { result } else { None }
+}
+
+unsafe fn fill_solid_rect(dc: HDC, rect: &RECT, color: &Color) -> Option<()> {
+    with_gdi_object(CreateSolidBrush(COLORREF(color.to_colorref())), |brush| {
+        (FillRect(dc, rect, brush) != 0).then_some(())
+    })
+}
+
+unsafe fn fill_solid_region(dc: HDC, region: HRGN, color: &Color) -> Option<()> {
+    with_gdi_object(CreateSolidBrush(COLORREF(color.to_colorref())), |brush| {
+        FillRgn(dc, region, brush).as_bool().then_some(())
+    })
+}
+
+unsafe fn draw_collapse_button(dc: HDC, rect: RECT, dark: bool, collapsed: bool, hovered: bool, used: f64) -> Option<()> {
     if hovered {
         let inset = sc(2);
         let area = CreateRoundRectRgn(rect.left + inset, rect.top + sc(4), rect.right - inset + 1, rect.bottom - sc(4) + 1, sc(8), sc(8));
         let fill = if dark { Color::new(55, 59, 65) } else { Color::new(224, 228, 233) };
-        let brush = CreateSolidBrush(COLORREF(fill.to_colorref()));
-        let _ = FillRgn(dc, area, brush);
-        let _ = DeleteObject(brush);
-        let _ = DeleteObject(area);
+        with_gdi_object(area, |area| fill_solid_region(dc, area, &fill))?;
     }
     let color = match (collapsed, used, dark, hovered) {
         (true, p, _, _) if p >= 95.0 => Color::new(244, 63, 94),
@@ -4204,30 +4268,41 @@ unsafe fn draw_collapse_button(dc: HDC, rect: RECT, dark: bool, collapsed: bool,
         _ => Color::new(62, 67, 75),
     };
     let glyph = if collapsed { 0xe76b } else { 0xe76c };
-    let _ = SetBkMode(dc, TRANSPARENT);
-    let _ = SetTextColor(dc, COLORREF(color.to_colorref()));
+    (SetBkMode(dc, TRANSPARENT) != 0).then_some(())?;
+    quota_text::set_color(dc, &color)?;
     for face in [windows::core::w!("Segoe Fluent Icons"), windows::core::w!("Segoe MDL2 Assets")] {
         let font = CreateFontW(-sc(12), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0 as u32,
             OUT_TT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, ANTIALIASED_QUALITY.0 as u32, 0, face);
-        if font.is_invalid() { continue; }
-        let old = SelectObject(dc, font);
-        let mut index = 0xffff;
-        let supported = GetGlyphIndicesW(dc, PCWSTR(&glyph), 1, &mut index, 1) == 1 && index != 0xffff;
-        if supported {
+        let supported = quota_text::with_font(dc, font, || {
+            let mut index = 0xffff;
+            (GetGlyphIndicesW(dc, PCWSTR(&glyph), 1, &mut index, 1) == 1).then_some(())?;
+            if index == 0xffff {
+                return Some(false);
+            }
             let mut bounds = rect;
-            DrawTextW(dc, &mut [glyph], &mut bounds, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
-        }
-        SelectObject(dc, old);
-        let _ = DeleteObject(font);
-        if supported { return; }
+            (DrawTextW(dc, &mut [glyph], &mut bounds, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX) != 0)
+                .then_some(true)
+        })?;
+        if supported { return Some(()); }
     }
     let (x, y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
     let dx = if collapsed { -sc(2) } else { sc(2) };
-    let pen = CreatePen(PS_SOLID, sc(1), COLORREF(color.to_colorref()));
-    let old = SelectObject(dc, pen);
-    let _ = Polyline(dc, &[POINT { x: x-dx, y: y-sc(4) }, POINT { x: x+dx, y }, POINT { x: x-dx, y: y+sc(4) }]);
-    SelectObject(dc, old);
-    let _ = DeleteObject(pen);
+    with_gdi_object(CreatePen(PS_SOLID, sc(1), COLORREF(color.to_colorref())), |pen| {
+        let old = SelectObject(dc, pen);
+        if old.is_invalid() {
+            return None;
+        }
+        let drawn = Polyline(dc, &[
+            POINT { x: x - dx, y: y - sc(4) },
+            POINT { x: x + dx, y },
+            POINT { x: x - dx, y: y + sc(4) },
+        ]).as_bool();
+        let restored = !SelectObject(dc, old).is_invalid();
+        if !restored {
+            let _ = SelectObject(dc, GetStockObject(BLACK_PEN));
+        }
+        (restored && drawn).then_some(())
+    })
 }
 
 fn paint_content(
@@ -4287,10 +4362,9 @@ fn paint_content(
     grok_accent: &Color,
     copilot_accent: &Color,
     button_only: bool,
-) {
+) -> Option<()> {
     unsafe {
         let is_dark = appearance.is_dark(is_dark);
-        let (label_width, _) = usage_layout_widths(language, appearance);
 
         let client_rect = RECT {
             left: 0,
@@ -4299,59 +4373,43 @@ fn paint_content(
             bottom: height,
         };
 
-        let bg_brush = CreateSolidBrush(COLORREF(bg.to_colorref()));
-        FillRect(hdc, &client_rect, bg_brush);
-        let _ = DeleteObject(bg_brush);
-
         if appearance.palette == Palette::HighContrastDark {
-            let corner = CreateSolidBrush(COLORREF(native_interop::colorref(11, 13, 19)));
-            FillRect(hdc, &client_rect, corner);
+            fill_solid_rect(hdc, &client_rect, &Color::new(11, 13, 19))?;
             let radius = sc(10);
-            let panel = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
-            let surface = CreateSolidBrush(COLORREF(bg.to_colorref()));
-            let steel = CreateSolidBrush(COLORREF(native_interop::colorref(30, 37, 51)));
-            let _ = FillRgn(hdc, panel, surface);
-            let _ = FrameRgn(hdc, panel, steel, 1, 1);
-            let _ = DeleteObject(panel);
-            let _ = DeleteObject(corner);
-            let _ = DeleteObject(surface);
-            let _ = DeleteObject(steel);
-        } else if !is_dark && !button_only {
+            let panel = CreateRoundRectRgn(0, 0, width.checked_add(1)?, height.checked_add(1)?, radius, radius);
+            with_gdi_object(panel, |panel| {
+                fill_solid_region(hdc, panel, bg)?;
+                with_gdi_object(CreateSolidBrush(COLORREF(native_interop::colorref(30, 37, 51))), |steel| {
+                    FrameRgn(hdc, panel, steel, 1, 1).as_bool().then_some(())
+                })
+            })?;
+        } else {
+            fill_solid_rect(hdc, &client_rect, bg)?;
+        }
+        if appearance.palette != Palette::HighContrastDark && !is_dark && !button_only {
             // Left divider
             let divider_h = sc(25);
             let divider_top = (height - divider_h) / 2;
             let divider_bottom = divider_top + divider_h;
 
-            let (div_left, div_right) = ((160, 160, 160), (230, 230, 230));
-
-            let left_brush = CreateSolidBrush(COLORREF(native_interop::colorref(
-                div_left.0, div_left.1, div_left.2,
-            )));
             let left_rect = RECT {
                 left: 0,
                 top: divider_top,
                 right: sc(2),
                 bottom: divider_bottom,
             };
-            FillRect(hdc, &left_rect, left_brush);
-            let _ = DeleteObject(left_brush);
+            fill_solid_rect(hdc, &left_rect, &Color::new(160, 160, 160))?;
 
-            let right_brush = CreateSolidBrush(COLORREF(native_interop::colorref(
-                div_right.0,
-                div_right.1,
-                div_right.2,
-            )));
             let right_rect = RECT {
                 left: sc(2),
                 top: divider_top,
                 right: sc(3),
                 bottom: divider_bottom,
             };
-            FillRect(hdc, &right_rect, right_brush);
-            let _ = DeleteObject(right_brush);
+            fill_solid_rect(hdc, &right_rect, &Color::new(230, 230, 230))?;
         }
 
-        if button_only { return; }
+        if button_only { return Some(()); }
 
         let content_x = sc(LEFT_DIVIDER_W) + sc(DIVIDER_RIGHT_MARGIN);
         let row_gap = if height < sc(WIDGET_HEIGHT) {
@@ -4364,11 +4422,13 @@ fn paint_content(
         let row2_y = row1_y + appearance.row_height() + row_gap;
         let single_row_y = (height - appearance.row_height()) / 2;
 
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, COLORREF(text_color.to_colorref()));
-
-        let font = create_widget_font(appearance);
-        let old_font = SelectObject(hdc, font);
+        (SetBkMode(hdc, TRANSPARENT) != 0).then_some(())?;
+        let label_font = quota_text::create_reset_font(sc(i32::from(appearance.window_label_font_size)));
+        let label_width = quota_text::with_font(hdc, label_font, || {
+            [strings.session_window, strings.weekly_window].into_iter().try_fold(0, |width, label| {
+                measured_text_width(hdc, label).map(|measured| width.max(measured))
+            })
+        })? + sc(2);
 
         // Keep the default aligned with the first row while allowing the user to
         // center marks or align them with the lower row.
@@ -4466,18 +4526,20 @@ fn paint_content(
                 accent: copilot_accent,
             },
         ];
-        let provider_text_widths = providers.map(|provider| {
-            (if show_session_window {
-                usage_value_width(hdc, provider.session_text, appearance)
+        let mut provider_text_widths = [0; 7];
+        for (index, provider) in providers.iter().enumerate().filter(|(_, provider)| provider.enabled) {
+            let session_width = if show_session_window {
+                try_usage_value_width(hdc, provider.session_text, appearance)?
             } else {
                 0
-            })
-            .max(if show_weekly_window {
-                usage_value_width(hdc, provider.weekly_text, appearance)
+            };
+            let weekly_width = if show_weekly_window {
+                try_usage_value_width(hdc, provider.weekly_text, appearance)?
             } else {
                 0
-            })
-        });
+            };
+            provider_text_widths[index] = session_width.max(weekly_width);
+        }
         let icon_tint = appearance.usage_text_color.or_else(|| {
             appearance
                 .provider_monochrome
@@ -4501,7 +4563,7 @@ fn paint_content(
                         } else {
                             icon_tint
                         },
-                    );
+                    ).then_some(())?;
                 }
                 icon_x += model_usage_width(
                     row_bar_segment_count(active_models),
@@ -4511,53 +4573,53 @@ fn paint_content(
             }
         }
 
-        if show_session_window {
-            draw_row(
-                hdc,
-                content_x,
-                if show_weekly_window {
-                    row1_y
-                } else {
-                    single_row_y
-                },
-                is_dark,
-                appearance,
-                text_color,
-                language,
-                strings.session_window,
-                false,
-                &providers,
-                appearance.provider_order,
-                track,
-                label_width,
-                provider_text_widths,
-            );
-        }
-        if show_weekly_window {
-            draw_row(
-                hdc,
-                content_x,
-                if show_session_window {
-                    row2_y
-                } else {
-                    single_row_y
-                },
-                is_dark,
-                appearance,
-                text_color,
-                language,
-                strings.weekly_window,
-                true,
-                &providers,
-                appearance.provider_order,
-                track,
-                label_width,
-                provider_text_widths,
-            );
-        }
-
-        SelectObject(hdc, old_font);
-        let _ = DeleteObject(font);
+        quota_text::with_font(hdc, create_widget_font(appearance), || {
+            if show_session_window {
+                draw_row(
+                    hdc,
+                    content_x,
+                    if show_weekly_window {
+                        row1_y
+                    } else {
+                        single_row_y
+                    },
+                    is_dark,
+                    appearance,
+                    text_color,
+                    language,
+                    strings.session_window,
+                    false,
+                    &providers,
+                    appearance.provider_order,
+                    track,
+                    label_width,
+                    provider_text_widths,
+                )?;
+            }
+            if show_weekly_window {
+                draw_row(
+                    hdc,
+                    content_x,
+                    if show_session_window {
+                        row2_y
+                    } else {
+                        single_row_y
+                    },
+                    is_dark,
+                    appearance,
+                    text_color,
+                    language,
+                    strings.weekly_window,
+                    true,
+                    &providers,
+                    appearance.provider_order,
+                    track,
+                    label_width,
+                    provider_text_widths,
+                )?;
+            }
+            Some(())
+        })
     }
 }
 
@@ -4601,15 +4663,10 @@ fn request_poll(hwnd: SendHwnd, force: bool) {
     {
         let mut state = lock_state();
         if let Some(s) = state.as_mut() {
-            let enabled = [
-                s.show_claude_code,
-                s.show_codex,
-                s.show_antigravity,
-                s.show_opencode,
-                s.show_cursor,
-                s.show_grok,
-                s.show_copilot,
-            ];
+            if s.initial_credential_probe_pending {
+                return;
+            }
+            let enabled = configured_providers(s);
             s.monitor.configure(enabled, Instant::now());
             if force {
                 s.monitor.force(Instant::now(), true);
@@ -5258,9 +5315,25 @@ fn recover_polling(hwnd: HWND, network: bool) {
 }
 
 fn schedule_wake_recovery(hwnd: HWND, delay_ms: u32) {
-    unsafe {
-        let _ = SetTimer(hwnd, TIMER_WAKE_RECOVERY, delay_ms, None);
+    let deadline = Instant::now() + Duration::from_millis(u64::from(delay_ms));
+    let scheduled = lock_state().as_mut().is_some_and(|s| s.visual_recovery.schedule(deadline, true));
+    if scheduled { arm_visual_recovery(hwnd); }
+}
+
+fn arm_visual_recovery(hwnd: HWND) {
+    let pending = lock_state().as_ref().and_then(|s| s.visual_recovery.pending);
+    if let Some((deadline, _)) = pending {
+        let ms = deadline.saturating_duration_since(Instant::now()).as_millis().clamp(1, u32::MAX as u128) as u32;
+        if unsafe { SetTimer(hwnd, TIMER_WAKE_RECOVERY, ms, None) } == 0 {
+            diagnose::recovery("unable to arm visual recovery timer; freshness timer will retry");
+        }
     }
+}
+
+fn service_visual_recovery(hwnd: HWND) {
+    let due = lock_state().as_mut().is_some_and(|s| s.visual_recovery.take_due(Instant::now()));
+    if due { request_visual_recovery(hwnd, false); }
+    else { arm_visual_recovery(hwnd); }
 }
 
 fn request_visual_recovery(hwnd: HWND, manual: bool) {
@@ -5276,21 +5349,23 @@ fn request_visual_recovery(hwnd: HWND, manual: bool) {
         return;
     }
     if dragging || MONITOR_TRANSITION_IN_PROGRESS.load(Ordering::Acquire) {
-        unsafe {
-            let timer = if manual {
-                TIMER_MANUAL_WAKE_RECOVERY
-            } else {
-                TIMER_WAKE_RECOVERY
-            };
-            let _ = SetTimer(hwnd, timer, 1_000, None);
+        if manual {
+            unsafe { SetTimer(hwnd, TIMER_MANUAL_WAKE_RECOVERY, 1_000, None); }
+        } else {
+            schedule_wake_recovery(hwnd, 1_000);
         }
         return;
     }
     if let Err(message) = replace_visual_window(hwnd) {
-        diagnose::log(format!("widget visual recovery failed: {message}"));
+        if let Some(s) = lock_state().as_mut() { s.visual_recovery.candidate_failed(Instant::now()); }
+        diagnose::recovery(format!("visual replacement failed; keeping previous widget and retrying: {message}"));
+        arm_visual_recovery(hwnd);
         if manual {
             show_error_message(hwnd, "Restore widget display", &message);
         }
+    } else {
+        if let Some(s) = lock_state().as_mut() { s.visual_recovery.candidate_succeeded(); }
+        unsafe { let _ = KillTimer(hwnd, TIMER_WAKE_RECOVERY); }
     }
 }
 
@@ -5312,7 +5387,8 @@ fn replace_visual_window(controller: HWND) -> Result<(), String> {
     let candidate = create_visual_window(language, total_widget_width())
         .map_err(|error| format!("Unable to create widget: {error}"))?;
     let prepared = place_visual_window(candidate, &target, offset, anchor_left);
-    let rendered = prepared.is_some() && render_layered_to(Some(candidate));
+    let rendered = prepared.as_ref().ok_or_else(|| "candidate placement failed".to_owned())
+        .and_then(|_| render_layered_to(Some(candidate)));
     let can_commit = {
         let state = lock_state();
         state.as_ref().is_some_and(|s| s.visual_hwnd.to_hwnd() == old
@@ -5320,10 +5396,11 @@ fn replace_visual_window(controller: HWND) -> Result<(), String> {
             && !EXIT_IN_PROGRESS.load(Ordering::Acquire)
             && !UNINSTALL_IN_PROGRESS.load(Ordering::Acquire)
     };
-    if !rendered || !can_commit || !unsafe { IsWindow(candidate).as_bool() } {
+    if rendered.is_err() || !can_commit || !unsafe { IsWindow(candidate).as_bool() } {
         unsafe { let _ = DestroyWindow(candidate); }
         CURRENT_DPI.store(previous_dpi, Ordering::Relaxed);
-        return Err("The replacement widget could not be drawn; the previous widget was retained.".into());
+        let reason = rendered.err().unwrap_or_else(|| "candidate is no longer current".into());
+        return Err(format!("The previous widget was retained: {reason}"));
     }
 
     // Clear tooltip subclass/ownership while its old HWND still exists. Neither
@@ -5336,7 +5413,7 @@ fn replace_visual_window(controller: HWND) -> Result<(), String> {
     unsafe { let _ = DestroyWindow(old); }
     update_quota_tooltips();
     apply_configured_widget_visibility(controller);
-    diagnose::log(format!("widget visual replaced: controller={controller:?} old={old:?} new={candidate:?}"));
+    diagnose::recovery(format!("widget visual replaced: controller={controller:?} old={old:?} new={candidate:?}"));
     Ok(())
 }
 
@@ -5428,6 +5505,10 @@ unsafe extern "system" fn wnd_proc(
             open_settings(hwnd, Page::Development);
             LRESULT(0)
         }
+        WM_WTSSESSION_CHANGE if wparam.0 == WTS_SESSION_UNLOCK as usize => {
+            schedule_wake_recovery(controller, 1_000);
+            LRESULT(0)
+        }
         WM_POWERBROADCAST
             if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize
                 || wparam.0 == PBT_APMRESUMESUSPEND as usize =>
@@ -5441,6 +5522,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED_MSG | WM_SETTINGCHANGE => {
+            if msg == WM_DISPLAYCHANGE { schedule_wake_recovery(controller, 1_000); }
             if msg == WM_DPICHANGED_MSG {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 CURRENT_DPI.store(new_dpi, Ordering::Relaxed);
@@ -5497,20 +5579,22 @@ unsafe extern "system" fn wnd_proc(
                 }
                 TIMER_WAKE_RECOVERY => {
                     let _ = KillTimer(hwnd, TIMER_WAKE_RECOVERY);
-                    request_visual_recovery(hwnd, false);
+                    service_visual_recovery(hwnd);
                 }
                 TIMER_MANUAL_WAKE_RECOVERY => {
                     let _ = KillTimer(hwnd, TIMER_MANUAL_WAKE_RECOVERY);
                     request_visual_recovery(hwnd, true);
                 }
                 TIMER_FRESHNESS => {
+                    service_visual_recovery(hwnd);
                     update_display();
                     position_at_taskbar_without_save();
                     render_layered();
-                    if settings_ui::is_open() && refresh_settings_availability() {
-                        publish_settings();
+                    if settings_ui::is_open() {
+                        request_settings_availability(false);
                     }
                 }
+                TIMER_CREDENTIAL_PROBE => complete_settings_availability(hwnd),
                 TIMER_UPDATE_CHECK => {
                     begin_update_check(hwnd, false);
                 }
@@ -5528,6 +5612,10 @@ unsafe extern "system" fn wnd_proc(
                 TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS,
             ));
             sync_tray_icons(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_CREDENTIAL_PROBE_COMPLETE => {
+            complete_settings_availability(hwnd);
             LRESULT(0)
         }
         WM_APP_UPDATE_CHECK_COMPLETE => {
@@ -5651,7 +5739,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            if let Some(s) = lock_state().as_mut() { s.collapse_pressed = false; }
+            if let Some(s) = lock_state().as_mut() { clear_mouse_capture(&mut s.dragging, &mut s.collapse_pressed); }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => {
@@ -5871,6 +5959,7 @@ unsafe extern "system" fn wnd_proc(
             if !is_main_window {
                 return LRESULT(0);
             }
+            let _ = WTSUnRegisterSessionNotification(hwnd);
             drop(watch);
             quota_tooltip::clear();
             if let Some(h) = hook {
@@ -5893,9 +5982,12 @@ fn show_context_menu(hwnd: HWND) {
 }
 
 fn open_settings(hwnd: HWND, page: Page) {
-    refresh_settings_availability();
+    let hwnd = controller_window(hwnd);
     match settings_ui::open(hwnd.0 as isize, page) {
-        Ok(()) => publish_settings(),
+        Ok(()) => {
+            request_settings_availability(false);
+            publish_settings();
+        }
         Err(error) => show_error_message(hwnd, "Settings unavailable", &error),
     }
 }
@@ -6193,8 +6285,8 @@ fn effective_provider_availability(state: &AppState) -> poller::ProviderAvailabi
     availability
 }
 
-fn effective_provider_visibility(state: &AppState) -> [bool; 7] {
-    let visibility = [
+fn configured_providers(state: &AppState) -> [bool; 7] {
+    [
         state.show_claude_code,
         state.show_codex,
         state.show_antigravity,
@@ -6202,7 +6294,11 @@ fn effective_provider_visibility(state: &AppState) -> [bool; 7] {
         state.show_cursor,
         state.show_grok,
         state.show_copilot,
-    ];
+    ]
+}
+
+fn effective_provider_visibility(state: &AppState) -> [bool; 7] {
+    let visibility = configured_providers(state);
     #[cfg(debug_assertions)]
     let visibility = development_provider_visibility(visibility, &state.development_overrides);
     visibility
@@ -6717,10 +6813,6 @@ fn widget_preview_image_impl(
     let grok = custom_color(appearance.grok_accent, grok_accent_color());
     let copilot = custom_color(appearance.copilot_accent, copilot_accent_color());
     unsafe {
-        let dc = CreateCompatibleDC(HDC::default());
-        if dc.is_invalid() {
-            return None;
-        }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -6733,16 +6825,13 @@ fn widget_preview_image_impl(
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
-        let bitmap =
-            CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
-        if bitmap.is_invalid() || bits.is_null() {
-            let _ = DeleteObject(bitmap);
-            let _ = DeleteDC(dc);
+        let surface = PaintBitmap::new(HDC::default(), |dc| {
+            CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default()
+        })?;
+        if bits.is_null() {
             return None;
         }
-        // Initialize the entire allocation even if a later GDI paint fails.
         std::ptr::write_bytes(bits.cast::<u8>(), 0, byte_count);
-        let previous = SelectObject(dc, bitmap);
         let strings = language.strings();
         let (session, weekly) = if language == LanguageId::SimplifiedChinese {
             ("82%  23:59重置".to_string(), "58%  12/31重置".to_string())
@@ -6763,8 +6852,8 @@ fn widget_preview_image_impl(
         #[cfg(not(debug_assertions))]
         let preview_values: [ProviderDisplay; 7] =
             std::array::from_fn(|_| preview_provider_display(&session, &weekly));
-        paint_content(
-            dc,
+        let painted = paint_content(
+            surface.dc,
             width,
             height,
             system_dark,
@@ -6821,14 +6910,11 @@ fn widget_preview_image_impl(
             &copilot,
             false,
         );
-        let _ = GdiFlush();
-        // SAFETY: the selected DIB provides byte_count initialized bytes until
-        // deletion below. Copy before releasing the bitmap and its DC.
+        if !GdiFlush().as_bool() || painted.is_none() {
+            return None;
+        }
         let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), byte_count);
         let image = encode_preview_bmp(width, height, pixels);
-        SelectObject(dc, previous);
-        let _ = DeleteObject(bitmap);
-        let _ = DeleteDC(dc);
         Some((
             format!("data:image/bmp;base64,{}", base64_encode(&image)),
             width,
@@ -6886,15 +6972,198 @@ fn publish_settings() {
     settings_ui::publish(settings_snapshot());
 }
 
-fn refresh_settings_availability() -> bool {
-    let availability = poller::provider_availability();
-    let mut state = lock_state();
-    let Some(s) = state.as_mut() else {
-        return false;
+type CredentialProbeResult = Result<poller::CredentialProbeReport, &'static str>;
+
+#[derive(Default)]
+struct CredentialProbe {
+    receiver: Option<mpsc::Receiver<CredentialProbeResult>>,
+    deadline: Option<Instant>,
+    last_completed: Option<Instant>,
+    waiting: Vec<settings_ui::Pending>,
+}
+
+impl CredentialProbe {
+    fn start(
+        &mut self,
+        now: Instant,
+        force: bool,
+    ) -> Option<(mpsc::Sender<CredentialProbeResult>, Instant)> {
+        if self.receiver.is_some()
+            || (!force && self.last_completed.is_some_and(|completed| {
+                now.saturating_duration_since(completed) < Duration::from_secs(2)
+            }))
+        {
+            return None;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let deadline = now + CREDENTIAL_PROBE_TIMEOUT;
+        self.receiver = Some(receiver);
+        self.deadline = Some(deadline);
+        Some((sender, deadline))
+    }
+
+    fn take_result(&mut self, now: Instant) -> Option<CredentialProbeResult> {
+        let result = match self.receiver.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err("credential probe worker disconnected"),
+            Err(mpsc::TryRecvError::Empty) => {
+                if now >= self.deadline? {
+                    // Release waiting callers without allowing another worker to overlap.
+                    self.deadline = None;
+                    return Some(Err("credential probe timed out"));
+                }
+                return None;
+            }
+        };
+        self.receiver = None;
+        self.deadline.take()?;
+        if result.is_ok() {
+            self.last_completed = Some(now);
+        }
+        Some(result)
+    }
+}
+
+thread_local! {
+    static CREDENTIAL_PROBE: std::cell::RefCell<CredentialProbe> =
+        std::cell::RefCell::new(CredentialProbe::default());
+}
+
+enum CredentialProbeRequest {
+    Current,
+    Pending,
+    Unavailable,
+}
+
+fn request_settings_availability(force: bool) -> CredentialProbeRequest {
+    use CredentialProbeRequest::*;
+    let Some(hwnd) = lock_state().as_ref().map(|s| s.hwnd) else {
+        return Unavailable;
     };
-    let changed = s.provider_availability != availability;
-    s.provider_availability = availability;
-    changed
+    // Also drain a result if its completion message could not be queued.
+    complete_settings_availability(hwnd.to_hwnd());
+    let sender = CREDENTIAL_PROBE.with(|probe| probe.borrow_mut().start(Instant::now(), force));
+    let Some((sender, deadline)) = sender else {
+        return CREDENTIAL_PROBE.with(|probe| {
+            let probe = probe.borrow();
+            if probe.deadline.is_some() {
+                Pending
+            } else if probe.receiver.is_some() {
+                Unavailable
+            } else {
+                Current
+            }
+        });
+    };
+    if unsafe {
+        SetTimer(hwnd.to_hwnd(), TIMER_CREDENTIAL_PROBE, CREDENTIAL_PROBE_TIMEOUT.as_millis() as u32, None)
+    } == 0 {
+        drop(sender);
+        diagnose::log("unable to start credential probe timer");
+        complete_settings_availability(hwnd.to_hwnd());
+        return Unavailable;
+    }
+    if let Err(error) = std::thread::Builder::new()
+        .name("credential-probe".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(|| poller::provider_availability(deadline))
+                .unwrap_or(Err("credential probe worker panicked"));
+            let _ = sender.send(result);
+            unsafe {
+                let _ = PostMessageW(
+                    hwnd.to_hwnd(),
+                    WM_APP_CREDENTIAL_PROBE_COMPLETE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        })
+    {
+        diagnose::log_error("unable to start credential probe", error);
+        complete_settings_availability(hwnd.to_hwnd());
+        return Unavailable;
+    }
+    Pending
+}
+
+fn complete_settings_availability(hwnd: HWND) {
+    let completion = CREDENTIAL_PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        let result = probe.take_result(Instant::now())?;
+        Some((result, std::mem::take(&mut probe.waiting)))
+    });
+    let Some((result, waiting)) = completion else {
+        return;
+    };
+    unsafe { let _ = KillTimer(hwnd, TIMER_CREDENTIAL_PROBE); }
+    if let Err(error) = &result {
+        diagnose::log(*error);
+    }
+    let (startup, credentials_changed, selection_changed) = {
+        let mut state = lock_state();
+        let Some(s) = state.as_mut() else {
+            return;
+        };
+        let startup = std::mem::take(&mut s.initial_credential_probe_pending);
+        let mut credentials_changed = false;
+        let mut selection_changed = false;
+        if let Ok(report) = &result {
+            let mut availability = report.availability;
+            if !report.claude_known {
+                availability.claude_code_available = s.provider_availability.claude_code_available;
+            }
+            credentials_changed = s.provider_availability != availability;
+            s.provider_availability = availability;
+            if startup {
+                let enabled = configured_providers(s);
+                let selected = startup_provider_selection(enabled, availability, report.claude_known);
+                selection_changed = selected != enabled;
+                [s.show_claude_code, s.show_codex, s.show_antigravity, s.show_opencode,
+                    s.show_cursor, s.show_grok, s.show_copilot] = selected;
+            }
+        }
+        (startup, credentials_changed, selection_changed)
+    };
+    if selection_changed {
+        let _ = persist_state_settings();
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_USAGE_UPDATED, WPARAM(0), LPARAM(0));
+        }
+    }
+    if startup {
+        request_poll(SendHwnd::from_hwnd(hwnd), false);
+    }
+    let mut replied = false;
+    for pending in waiting {
+        if !pending.cancelled.load(Ordering::Acquire) {
+            handle_settings_request(hwnd, pending, result.is_err());
+            replied = true;
+        }
+    }
+    if !replied && (credentials_changed || selection_changed) && settings_ui::is_open() {
+        publish_settings();
+    }
+}
+
+fn request_enables_provider(operation: &Operation, enabled: [bool; 7]) -> bool {
+    let enables = |key, value: &serde_json::Value| {
+        let index = match key {
+            Key::ShowClaudeCode => 0,
+            Key::ShowCodex => 1,
+            Key::ShowAntigravity => 2,
+            Key::ShowOpenCode => 3,
+            Key::ShowCursor => 4,
+            Key::ShowGrok => 5,
+            Key::ShowCopilot => 6,
+            _ => return false,
+        };
+        !enabled[index] && value.as_bool() == Some(true)
+    };
+    match operation {
+        Operation::Set { key, value } => enables(*key, value),
+        Operation::SetBatch { changes } => changes.iter().any(|change| enables(change.key, &change.value)),
+        _ => false,
+    }
 }
 
 fn handle_settings_requests(hwnd: HWND) {
@@ -6907,85 +7176,97 @@ fn handle_settings_requests(hwnd: HWND) {
             continue;
         }
         handled_request = true;
-        if let Operation::Preview { changes } = &pending.request.operation {
-            // Drafts are read-only: no credential polling, publication, revision
-            // increment, persistence, HWND operation or backend reconfiguration.
-            let preview = preview_settings_snapshot(changes);
-            let (state, result) = match preview {
-                Ok(state) => (state, Ok(())),
-                Err(error) => (settings_snapshot(), Err(error)),
-            };
-            let reply = settings_reply(pending.request.id, settings_ui::revision(), state, result);
-            let _ = pending.reply.try_send(reply);
-            continue;
-        }
-        #[cfg(debug_assertions)]
-        let development_result = match &pending.request.operation {
-            Operation::DevelopmentOverride {
-                provider,
-                enabled,
-                force_available,
-                session_percent,
-                weekly_percent,
-            } => Some(apply_development_override(
-                *provider,
-                *enabled,
-                *force_available,
-                *session_percent,
-                *weekly_percent,
-            )),
-            Operation::DevelopmentReset => Some(reset_development_overrides()),
-            _ => None,
-        };
-        #[cfg(debug_assertions)]
-        if let Some(result) = development_result {
-            let state = settings_snapshot();
-            settings_ui::publish(state.clone());
-            let reply = settings_reply(pending.request.id, settings_ui::revision(), state, result);
-            let _ = pending.reply.try_send(reply);
-            continue;
-        }
-        refresh_settings_availability();
-        SETTINGS_SAVE_ERROR.with(|slot| slot.borrow_mut().take());
-        let result = match pending.request.operation {
-            Operation::Get => Ok(()),
-            Operation::Set {
-                key: Key::SettingsPaneOpen,
-                value,
-            } => setting_value(value).and_then(apply_settings_pane_open),
-            Operation::Set { key, value } => {
-                apply_settings_batch(hwnd, &[settings_ui::Change { key, value }])
+        let operation = &pending.request.operation;
+        let enabled = lock_state().as_ref().map_or([false; 7], |state| {
+            if state.initial_credential_probe_pending {
+                [false; 7]
+            } else {
+                configured_providers(state)
             }
-            Operation::SetBatch { changes }
-                if changes.len() == 1 && changes[0].key == Key::SettingsPaneOpen =>
-            {
-                setting_value(changes[0].value.clone()).and_then(apply_settings_pane_open)
-            }
-            Operation::SetBatch { changes } => apply_settings_batch(hwnd, &changes),
-            Operation::Preview { .. } => unreachable!("preview handled without side effects"),
-            Operation::Persist => persist_settings_request(),
-            Operation::Action { action } => apply_settings_action(hwnd, action)
-                .map_err(|message| SettingsApplyError::new("action_failed", message))
-                .and_then(|()| {
-                    SETTINGS_SAVE_ERROR
-                        .with(|slot| slot.borrow_mut().take())
-                        .map_or(Ok(()), |message| {
-                            Err(SettingsApplyError::new("save_failed", message))
-                        })
+        });
+        if request_enables_provider(operation, enabled) {
+            match request_settings_availability(false) {
+                CredentialProbeRequest::Pending => CREDENTIAL_PROBE.with(|probe| {
+                    let mut probe = probe.borrow_mut();
+                    probe.waiting.retain(|request| !request.cancelled.load(Ordering::Acquire));
+                    probe.waiting.push(pending);
                 }),
-            #[cfg(debug_assertions)]
-            Operation::DevelopmentOverride { .. } | Operation::DevelopmentReset => {
-                unreachable!("development operations are handled before settings updates")
+                CredentialProbeRequest::Current => handle_settings_request(hwnd, pending, false),
+                CredentialProbeRequest::Unavailable => handle_settings_request(hwnd, pending, true),
             }
+            continue;
+        }
+        if matches!(operation, Operation::Get | Operation::Set { .. }
+            | Operation::SetBatch { .. } | Operation::Persist)
+        {
+            request_settings_availability(false);
+        }
+        handle_settings_request(hwnd, pending, false);
+    }
+    if !handled_request && settings_ui::is_open() {
+        // A save notification can arrive without a pipe request.
+        publish_settings();
+    }
+}
+
+fn handle_settings_request(hwnd: HWND, pending: settings_ui::Pending, probe_failed: bool) {
+    if let Operation::Preview { changes } = &pending.request.operation {
+        // Drafts are read-only: no credential polling, publication, revision
+        // increment, persistence, HWND operation or backend reconfiguration.
+        let preview = preview_settings_snapshot(changes);
+        let (state, result) = match preview {
+            Ok(state) => (state, Ok(())),
+            Err(error) => (settings_snapshot(), Err(error)),
         };
-        let state = settings_snapshot();
-        settings_ui::publish(state.clone());
         let reply = settings_reply(pending.request.id, settings_ui::revision(), state, result);
         let _ = pending.reply.try_send(reply);
+        return;
     }
-    if !handled_request {
-        refresh_settings_availability();
-        publish_settings();
+    let result = if probe_failed {
+        Err(SettingsApplyError::new("unavailable", "Could not check local provider credentials."))
+    } else {
+        apply_settings_operation(hwnd, pending.request.operation)
+    };
+    let state = settings_snapshot();
+    settings_ui::publish(state.clone());
+    let reply = settings_reply(pending.request.id, settings_ui::revision(), state, result);
+    let _ = pending.reply.try_send(reply);
+}
+
+fn apply_settings_operation(hwnd: HWND, operation: Operation) -> Result<(), SettingsApplyError> {
+    SETTINGS_SAVE_ERROR.with(|slot| slot.borrow_mut().take());
+    match operation {
+        Operation::Get => Ok(()),
+        Operation::Set {
+            key: Key::SettingsPaneOpen,
+            value,
+        } => setting_value(value).and_then(apply_settings_pane_open),
+        Operation::Set { key, value } => {
+            apply_settings_batch(hwnd, &[settings_ui::Change { key, value }])
+        }
+        Operation::SetBatch { changes }
+            if changes.len() == 1 && changes[0].key == Key::SettingsPaneOpen =>
+        {
+            setting_value(changes[0].value.clone()).and_then(apply_settings_pane_open)
+        }
+        Operation::SetBatch { changes } => apply_settings_batch(hwnd, &changes),
+        Operation::Preview { .. } => unreachable!("preview handled without side effects"),
+        Operation::Persist => persist_settings_request(),
+        Operation::Action { action } => apply_settings_action(hwnd, action)
+            .map_err(|message| SettingsApplyError::new("action_failed", message))
+            .and_then(|()| {
+                SETTINGS_SAVE_ERROR
+                    .with(|slot| slot.borrow_mut().take())
+                    .map_or(Ok(()), |message| {
+                        Err(SettingsApplyError::new("save_failed", message))
+                    })
+            }),
+        #[cfg(debug_assertions)]
+        Operation::DevelopmentOverride { provider, enabled, force_available, session_percent, weekly_percent } => {
+            apply_development_override(provider, enabled, force_available, session_percent, weekly_percent)
+        }
+        #[cfg(debug_assertions)]
+        Operation::DevelopmentReset => reset_development_overrides(),
     }
 }
 
@@ -7919,7 +8200,7 @@ fn draw_row(
     track: &Color,
     label_width: i32,
     provider_text_widths: [i32; 7],
-) {
+) -> Option<()> {
     let active_models = providers.iter().filter(|provider| provider.enabled).count() as i32;
     let segment_count = row_bar_segment_count(active_models);
     let value_color = custom_color(appearance.usage_text_color, *text_color);
@@ -7930,25 +8211,24 @@ fn draw_row(
         } else {
             *text_color
         };
-        let _ = SetTextColor(hdc, COLORREF(label_color.to_colorref()));
+        quota_text::set_color(hdc, &label_color)?;
         let label_font =
             quota_text::create_reset_font(sc(i32::from(appearance.window_label_font_size)));
-        let previous_font = SelectObject(hdc, label_font);
-        let mut label_wide: Vec<u16> = label.encode_utf16().collect();
-        let mut label_rect = RECT {
-            left: x,
-            top: y,
-            right: x + label_width,
-            bottom: y + appearance.row_height(),
-        };
-        let _ = DrawTextW(
-            hdc,
-            &mut label_wide,
-            &mut label_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        SelectObject(hdc, previous_font);
-        let _ = DeleteObject(label_font);
+        quota_text::with_font(hdc, label_font, || {
+            let mut label_wide: Vec<u16> = label.encode_utf16().collect();
+            let mut label_rect = RECT {
+                left: x,
+                top: y,
+                right: x + label_width,
+                bottom: y + appearance.row_height(),
+            };
+            (DrawTextW(
+                hdc,
+                &mut label_wide,
+                &mut label_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            ) != 0).then_some(())
+        })?;
 
         let mut model_x = x + label_width + sc(LABEL_RIGHT_MARGIN);
         for provider_id in provider_order {
@@ -7980,11 +8260,12 @@ fn draw_row(
                 provider_text_widths[index],
                 is_dark,
                 appearance,
-            );
+            )?;
             model_x += model_usage_width(segment_count, provider_text_widths[index], appearance)
                 + appearance.provider_spacing.scaled_gap();
         }
     }
+    Some(())
 }
 
 fn provider_icon_width(appearance: Appearance) -> i32 {
@@ -8015,41 +8296,46 @@ fn model_usage_width(segment_count: i32, text_width: i32, appearance: Appearance
 /// The widget still reserves the translated worst-case width in its overall
 /// size, so a later long reset value can never be clipped by the window edge.
 fn usage_value_width(hdc: HDC, value: &str, appearance: Appearance) -> i32 {
+    try_usage_value_width(hdc, value, appearance).unwrap_or_else(|| {
+        let percent_width = if appearance.show_percentage {
+            sc(quota_text::percent_width(appearance.font_px()))
+        } else {
+            0
+        };
+        percent_width + sc(3)
+    })
+}
+
+fn measured_text_width(hdc: HDC, value: &str) -> Option<i32> {
+    let wide: Vec<u16> = value.encode_utf16().collect();
+    let mut size = SIZE::default();
+    unsafe { GetTextExtentPoint32W(hdc, &wide, &mut size).as_bool().then_some(size.cx) }
+}
+
+fn try_usage_value_width(hdc: HDC, value: &str, appearance: Appearance) -> Option<i32> {
     let percent_width = if appearance.show_percentage {
         sc(quota_text::percent_width(appearance.font_px()))
     } else {
         0
     };
     if !appearance.show_reset_time {
-        return percent_width;
+        return Some(percent_width);
     }
     let (_, reset) = quota_text::parts(value);
     if reset.is_empty() {
-        return percent_width;
+        return Some(percent_width);
     }
 
-    unsafe {
+    let measured = unsafe {
         let font = quota_text::create_reset_font(sc(appearance.font_px()));
-        if font.is_invalid() {
-            return percent_width + sc(3);
-        }
-        let old_font = SelectObject(hdc, font);
-        let wide: Vec<u16> = reset.encode_utf16().collect();
-        let mut size = SIZE::default();
-        let measured = if GetTextExtentPoint32W(hdc, &wide, &mut size).as_bool() {
-            size.cx
-        } else {
-            0
-        };
-        SelectObject(hdc, old_font);
-        let _ = DeleteObject(font);
-        (if appearance.show_percentage {
-            sc(quota_text::reset_offset(appearance.font_px()))
-        } else {
-            0
-        }) + measured
-            + sc(3)
-    }
+        quota_text::with_font(hdc, font, || measured_text_width(hdc, reset))?
+    };
+    let reset_x = if appearance.show_percentage {
+        sc(quota_text::reset_offset(appearance.font_px()))
+    } else {
+        0
+    };
+    Some(reset_x + measured + sc(3))
 }
 
 fn usage_bar_fill_percentage(percent: f64, text: &str) -> f64 {
@@ -8073,7 +8359,7 @@ fn draw_usage_bar(
     text_width: i32,
     is_dark: bool,
     appearance: Appearance,
-) {
+) -> Option<()> {
     let seg_w = sc(SEGMENT_W);
     let seg_h = appearance.bar_height();
     let seg_gap = sc(SEGMENT_GAP);
@@ -8092,10 +8378,10 @@ fn draw_usage_bar(
                 right: bar_x + i * (seg_w + seg_gap) + seg_w,
                 bottom: bar_y + seg_h,
             };
-            draw_rounded_rect(hdc, &rect, track, corner_r);
+            draw_rounded_rect(hdc, &rect, track, corner_r)?;
             let fraction =
                 (percent_clamped * segment_count as f64 / 100.0 - i as f64).clamp(0.0, 1.0);
-            fill_rounded_bar(hdc, &rect, fraction, accent, corner_r);
+            fill_rounded_bar(hdc, &rect, fraction, accent, corner_r)?;
         }
     } else {
         let rect = RECT {
@@ -8104,8 +8390,8 @@ fn draw_usage_bar(
             right: bar_x + bar_width,
             bottom: bar_y + seg_h,
         };
-        draw_rounded_rect(hdc, &rect, track, corner_r);
-        fill_rounded_bar(hdc, &rect, percent_clamped / 100.0, accent, corner_r);
+        draw_rounded_rect(hdc, &rect, track, corner_r)?;
+        fill_rounded_bar(hdc, &rect, percent_clamped / 100.0, accent, corner_r)?;
     }
 
     let text_x = bar_x
@@ -8127,44 +8413,36 @@ fn draw_usage_bar(
         appearance.show_percentage,
         appearance.show_reset_time,
         sc,
-    );
+    )
 }
 
-fn fill_rounded_bar(hdc: HDC, rect: &RECT, fraction: f64, color: &Color, radius: i32) {
-    draw_rounded_shape(hdc, rect, color, radius, fraction);
+fn fill_rounded_bar(hdc: HDC, rect: &RECT, fraction: f64, color: &Color, radius: i32) -> Option<()> {
+    draw_rounded_shape(hdc, rect, color, radius, fraction)
 }
 
-fn draw_rounded_rect(hdc: HDC, rect: &RECT, color: &Color, radius: i32) {
-    draw_rounded_shape(hdc, rect, color, radius, 1.0);
+fn draw_rounded_rect(hdc: HDC, rect: &RECT, color: &Color, radius: i32) -> Option<()> {
+    draw_rounded_shape(hdc, rect, color, radius, 1.0)
 }
 
 /// Supersample small bar shapes so their rounded ends stay smooth at taskbar scale.
-fn draw_rounded_shape(hdc: HDC, rect: &RECT, color: &Color, radius: i32, fraction: f64) {
+fn draw_rounded_shape(hdc: HDC, rect: &RECT, color: &Color, radius: i32, fraction: f64) -> Option<()> {
     const SCALE: i32 = 4;
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
     if width <= 0 || height <= 0 {
-        return;
+        return None;
     }
-    let scaled_width = width * SCALE;
-    let scaled_height = height * SCALE;
+    let scaled_width = width.checked_mul(SCALE)?;
+    let scaled_height = height.checked_mul(SCALE)?;
     let scaled_fill_width = (scaled_width as f64 * fraction.clamp(0.0, 1.0)).round() as i32;
     if scaled_fill_width <= 0 {
-        return;
+        return Some(());
     }
     unsafe {
-        let memory_dc = CreateCompatibleDC(hdc);
-        if memory_dc.is_invalid() {
-            return;
-        }
-        let bitmap = CreateCompatibleBitmap(hdc, width * SCALE, height * SCALE);
-        if bitmap.is_invalid() {
-            let _ = DeleteDC(memory_dc);
-            return;
-        }
-        let old_bitmap = SelectObject(memory_dc, bitmap);
-        let _ = SetStretchBltMode(memory_dc, HALFTONE);
-        let _ = StretchBlt(
+        let surface = PaintBitmap::new(hdc, |_| CreateCompatibleBitmap(hdc, scaled_width, scaled_height))?;
+        let memory_dc = surface.dc;
+        (SetStretchBltMode(memory_dc, HALFTONE) != 0).then_some(())?;
+        StretchBlt(
             memory_dc,
             0,
             0,
@@ -8176,11 +8454,11 @@ fn draw_rounded_shape(hdc: HDC, rect: &RECT, color: &Color, radius: i32, fractio
             width,
             height,
             SRCCOPY,
-        );
+        ).as_bool().then_some(())?;
         let cap_diameter = (radius * 2 * SCALE)
             .min(scaled_fill_width)
             .min(scaled_height);
-        let rgn = CreateRoundRectRgn(
+        let region = CreateRoundRectRgn(
             0,
             0,
             scaled_fill_width + 1,
@@ -8188,10 +8466,9 @@ fn draw_rounded_shape(hdc: HDC, rect: &RECT, color: &Color, radius: i32, fractio
             cap_diameter,
             cap_diameter,
         );
-        let brush = CreateSolidBrush(COLORREF(color.to_colorref()));
-        let _ = FillRgn(memory_dc, rgn, brush);
-        let _ = SetStretchBltMode(hdc, HALFTONE);
-        let _ = StretchBlt(
+        with_gdi_object(region, |region| fill_solid_region(memory_dc, region, color))?;
+        (SetStretchBltMode(hdc, HALFTONE) != 0).then_some(())?;
+        StretchBlt(
             hdc,
             rect.left,
             rect.top,
@@ -8203,18 +8480,142 @@ fn draw_rounded_shape(hdc: HDC, rect: &RECT, color: &Color, radius: i32, fractio
             scaled_width,
             scaled_height,
             SRCCOPY,
-        );
-        let _ = DeleteObject(rgn);
-        let _ = DeleteObject(brush);
-        SelectObject(memory_dc, old_bitmap);
-        let _ = DeleteObject(bitmap);
-        let _ = DeleteDC(memory_dc);
+        ).as_bool().then_some(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsed_arrow_paints_pixels_in_memory_dib() {
+        let size = sc(COLLAPSED_WIDGET_WIDTH);
+        let height = sc(WIDGET_HEIGHT);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rect = RECT { left: 0, top: 0, right: size, bottom: height };
+        unsafe {
+            let mut bits = std::ptr::null_mut();
+            let surface = PaintBitmap::new(HDC::default(), |dc| {
+                CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap()
+            }).unwrap();
+            assert!(!bits.is_null());
+            let count = (size * height) as usize;
+            for hovered in [false, true] {
+                fill_solid_rect(surface.dc, &rect, &Color::new(0, 0, 0)).unwrap();
+                let painted = draw_collapse_button(surface.dc, rect, true, true, hovered, 0.0);
+                assert!(finish_layered_frame(painted.is_some(), || GdiFlush().as_bool(), || {
+                    std::slice::from_raw_parts(bits.cast::<u32>(), count)
+                        .iter()
+                        .any(|pixel| pixel & 0x00ff_ffff > 0x0060_6060)
+                        .then_some(()).ok_or_else(|| "arrow has no visible pixels".to_owned())
+                }).is_ok(), "arrow missing with hovered={hovered}");
+            }
+        }
+    }
+
+    #[test]
+    fn layered_frame_never_submits_after_paint_or_flush_failure() {
+        for (painted, flushed, accepted, expected_submissions, expected_result) in [
+            (false, true, true, 0, false),
+            (true, false, true, 0, false),
+            (true, true, false, 1, false),
+            (true, true, true, 1, true),
+        ] {
+            let mut flushes = 0;
+            let mut submissions = 0;
+            let rendered = finish_layered_frame(
+                painted,
+                || { flushes += 1; flushed },
+                || { submissions += 1; accepted.then_some(()).ok_or_else(|| "submission rejected".to_owned()) },
+            );
+            assert_eq!((flushes, submissions, rendered.is_ok()), (1, expected_submissions, expected_result));
+        }
+    }
+
+    #[test]
+    fn frame_failures_recover_once_after_three_consecutive_failures() {
+        let now = Instant::now();
+        let mut recovery = VisualRecovery::default();
+        assert!(!recovery.frame(false, now));
+        assert!(!recovery.frame(false, now));
+        assert!(!recovery.frame(true, now));
+        assert!(!recovery.frame(false, now));
+        assert!(!recovery.frame(false, now));
+        assert!(recovery.frame(false, now));
+        assert!(!recovery.frame(false, now));
+        assert!(!recovery.frame(true, now));
+        assert!(!recovery.take_due(now));
+        for _ in 0..3 { recovery.frame(false, now); }
+        assert!(recovery.take_due(now));
+        assert!(!recovery.take_due(now));
+    }
+
+    #[test]
+    fn candidate_failure_retries_at_bounded_deadlines_despite_other_events() {
+        let mut now = Instant::now();
+        let mut recovery = VisualRecovery::default();
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            recovery.candidate_failed(now);
+            assert!(!recovery.schedule(now, true));
+            assert!(!recovery.frame(true, now));
+            now += Duration::from_secs(seconds);
+            assert!(!recovery.take_due(now - Duration::from_millis(1)));
+            assert!(recovery.take_due(now));
+            assert!(!recovery.take_due(now));
+        }
+        recovery.candidate_succeeded();
+        recovery.candidate_failed(now);
+        assert!(recovery.take_due(now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn shell_events_do_not_postpone_recovery_or_lose_it_to_a_good_frame() {
+        let now = Instant::now();
+        let mut recovery = VisualRecovery::default();
+        let resume = now + Duration::from_secs(5);
+        assert!(recovery.schedule(resume, true));
+        assert!(!recovery.schedule(resume + Duration::from_secs(1), true));
+        assert!(!recovery.frame(true, now));
+        assert!(!recovery.take_due(now));
+        assert!(recovery.take_due(resume));
+        assert!(!recovery.take_due(resume));
+    }
+
+    #[test]
+    fn watchdog_retries_failed_posts_and_unresolved_deliveries() {
+        let now = Instant::now();
+        let mut retry = WatchdogRetry::default();
+        let stale = TaskbarWatchdogAction::Refresh;
+        assert!(retry.ready(42, stale, now));
+        retry.posted(42, stale, now, false);
+        assert!(!retry.ready(42, stale, now));
+        let later = now + Duration::from_secs(4);
+        assert!(retry.ready(42, stale, later));
+        retry.posted(42, stale, later, true);
+        assert!(!retry.ready(42, stale, later + Duration::from_secs(29)));
+        assert!(retry.ready(42, stale, later + Duration::from_secs(30)));
+        assert!(retry.ready(42, TaskbarWatchdogAction::Replace, later));
+        assert!(retry.ready(43, stale, later));
+    }
+
+    #[test]
+    fn capture_loss_clears_drag_and_collapse_press() {
+        for (mut dragging, mut pressed) in [(true, false), (false, true), (true, true)] {
+            clear_mouse_capture(&mut dragging, &mut pressed);
+            assert!(!dragging && !pressed);
+        }
+    }
 
     #[test]
     fn collapse_button_hit_regions() {
@@ -9330,7 +9731,7 @@ mod tests {
         );
         assert_eq!(
             taskbar_watchdog_action(false, true, false, false),
-            TaskbarWatchdogAction::Relaunch,
+            TaskbarWatchdogAction::Replace,
             "a destroyed widget HWND requires process recovery"
         );
     }
@@ -10097,23 +10498,87 @@ mod tests {
     }
 
     #[test]
+    fn credential_probe_coalesces_requests_and_throttles_cached_reads() {
+        let now = Instant::now();
+        let mut probe = CredentialProbe::default();
+        let (sender, deadline) = probe.start(now, false).unwrap();
+        assert_eq!(deadline, now + CREDENTIAL_PROBE_TIMEOUT);
+        assert!(probe.start(now, false).is_none());
+        assert!(probe.start(now, true).is_none());
+        assert!(probe.take_result(now).is_none());
+
+        let availability = provider_availability_for_tests();
+        sender.send(Ok(poller::CredentialProbeReport { availability, claude_known: true })).unwrap();
+        assert_eq!(probe.take_result(now).unwrap().unwrap().availability, availability);
+        assert!(probe.take_result(now).is_none());
+        assert!(probe.start(now + Duration::from_secs(1), false).is_none());
+        assert!(probe.start(now + Duration::from_secs(2), false).is_some());
+
+        let mut probe = CredentialProbe::default();
+        let (sender, _) = probe.start(now, false).unwrap();
+        drop(sender);
+        assert!(probe.take_result(now).unwrap().is_err());
+        assert!(probe.start(now, false).is_some());
+    }
+
+    #[test]
+    fn credential_probe_timeout_releases_callers_and_discards_late_result() {
+        let now = Instant::now();
+        let mut probe = CredentialProbe::default();
+        let (sender, deadline) = probe.start(now, false).unwrap();
+        assert!(probe.take_result(deadline - Duration::from_millis(1)).is_none());
+        assert_eq!(probe.take_result(deadline).unwrap().err(), Some("credential probe timed out"));
+        assert!(probe.deadline.is_none());
+        assert!(probe.start(deadline, true).is_none());
+        assert!(probe.take_result(deadline).is_none());
+
+        sender.send(Ok(poller::CredentialProbeReport {
+            availability: provider_availability_for_tests(),
+            claude_known: true,
+        })).unwrap();
+        assert!(probe.take_result(deadline).is_none());
+        assert!(probe.last_completed.is_none());
+        assert!(probe.start(deadline, false).is_some());
+    }
+
+    #[test]
+    fn settings_only_wait_for_new_provider_enables() {
+        let mut enabled = [false; 7];
+        enabled[0] = true;
+        for (operation, must_probe) in [
+            (Operation::Get, false),
+            (Operation::Persist, false),
+            (Operation::Action { action: Action::Refresh }, false),
+            (Operation::Preview { changes: vec![settings_ui::Change { key: Key::ShowCodex, value: true.into() }] }, false),
+            (Operation::Set { key: Key::ShowCodex, value: true.into() }, true),
+            (Operation::Set { key: Key::ShowClaudeCode, value: true.into() }, false),
+            (Operation::Set { key: Key::ShowClaudeCode, value: false.into() }, false),
+            (Operation::Set { key: Key::SettingsPaneOpen, value: true.into() }, false),
+            (Operation::SetBatch { changes: vec![
+                settings_ui::Change { key: Key::ShowClaudeCode, value: false.into() },
+                settings_ui::Change { key: Key::ShowCodex, value: true.into() },
+            ] }, true),
+        ] {
+            assert_eq!(request_enables_provider(&operation, enabled), must_probe, "{operation:?}");
+        }
+    }
+
+    #[test]
     fn unavailable_claude_cli_is_disabled_without_disabling_codex() {
-        let settings = SettingsFile {
-            show_claude_code: true,
-            show_codex: false,
-            show_antigravity: false,
-            show_opencode: false,
-            show_cursor: false,
-            show_grok: false,
-            show_copilot: false,
-            ..SettingsFile::default()
+        let claude_only = [true, false, false, false, false, false, false];
+        let availability = poller::ProviderAvailability {
+            codex_available: true,
+            ..Default::default()
         };
-
-        let (settings, changed) = apply_claude_code_availability(settings, false);
-
-        assert!(changed);
-        assert!(!settings.show_claude_code);
-        assert!(settings.show_codex);
+        assert_eq!(
+            startup_provider_selection(claude_only, availability, true),
+            [false, true, false, false, false, false, false],
+        );
+        assert_eq!(
+            startup_provider_selection(claude_only, poller::ProviderAvailability::default(), true),
+            [false; 7],
+        );
+        assert_eq!(startup_provider_selection(claude_only, availability, false), claude_only);
     }
 
     #[test]
@@ -10136,27 +10601,17 @@ mod tests {
 
     #[test]
     fn startup_disables_unavailable_providers_without_fallback() {
-        let mut settings = SettingsFile {
-            show_claude_code: true,
-            show_codex: true,
-            show_antigravity: true,
-            show_opencode: true,
-            show_cursor: true,
-            show_grok: true,
-            show_copilot: true,
-            ..SettingsFile::default()
+        let availability = poller::ProviderAvailability {
+            codex_available: true,
+            ..Default::default()
         };
-        let mut availability = poller::ProviderAvailability::default();
-        availability.codex_available = true;
-        assert!(disable_unavailable_startup_providers(&mut settings, availability));
-        assert!(settings.show_codex);
-        assert!(!settings.show_claude_code && !settings.show_cursor && !settings.show_copilot);
-        assert!(!settings.show_antigravity && !settings.show_opencode && !settings.show_grok);
-        assert!(!disable_unavailable_startup_providers(&mut settings, availability));
-        assert!(disable_unavailable_startup_providers(
-            &mut settings, poller::ProviderAvailability::default()
-        ));
-        assert!(!settings.show_codex);
+        let selected = startup_provider_selection([true; 7], availability, true);
+        assert_eq!(selected, [false, true, false, false, false, false, false]);
+        assert_eq!(startup_provider_selection(selected, availability, true), selected);
+        assert_eq!(
+            startup_provider_selection(selected, poller::ProviderAvailability::default(), true),
+            [false; 7],
+        );
     }
 
     #[test]
@@ -10249,6 +10704,7 @@ unsafe fn handle_command(hwnd: HWND, id: u16) {
             request_visual_recovery(hwnd, true);
         }
         1 => {
+            request_settings_availability(true);
             {
                 let mut state = lock_state();
                 if let Some(s) = state.as_mut() {

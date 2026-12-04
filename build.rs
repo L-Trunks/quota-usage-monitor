@@ -3,12 +3,13 @@ use winres::{VersionInfo, WindowsResource};
 fn main() {
     embed_settings_payload();
     let version = env!("CARGO_PKG_VERSION");
-
-    // Embed the icon and richer PE version metadata into the executable.
+    let manifest = "src/quota-usage.manifest";
+    println!("cargo:rerun-if-changed={manifest}");
     let mut res = WindowsResource::new();
     let numeric_version = pack_version(version);
 
     res.set_icon("src/icons/redesign/quota-usage-monitor.ico")
+        .set_manifest_file(manifest)
         .set("CompanyName", "datarose.net")
         .set("ProductName", "Quota Usage Monitor")
         .set("FileDescription", "Quota Usage Monitor")
