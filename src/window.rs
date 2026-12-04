@@ -14,9 +14,9 @@ use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
-use windows::Win32::UI::Controls::{NMHDR, TTN_SHOW};
+use windows::Win32::UI::Controls::{NMHDR, TTN_SHOW, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{ExtractIconExW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -139,6 +139,10 @@ struct AppState {
     drag_start_client_x: i32,
     drag_start_offset: i32,
 
+    collapsible: bool,
+    widget_collapsed: bool,
+    collapse_hovered: bool,
+    collapse_pressed: bool,
     widget_visible: bool,
     settings_pane_open: bool,
 }
@@ -224,6 +228,8 @@ const IDM_UNINSTALL: u16 = 105;
 const IDM_MONITOR_FIRST: u16 = 200;
 const MAX_MONITOR_MENU_ITEMS: usize = 100;
 const IDM_SETTINGS: u16 = 106;
+const IDM_TOGGLE_COLLAPSIBLE: u16 = 109;
+const IDM_TOGGLE_COLLAPSE: u16 = 110;
 const IDM_RESTORE_WIDGET_DISPLAY: u16 = 108;
 const TIMER_MANUAL_WAKE_RECOVERY: usize = 8;
 #[cfg(debug_assertions)]
@@ -859,6 +865,10 @@ struct SettingsFile {
     appearance: Appearance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_update_check_unix: Option<u64>,
+    #[serde(default = "default_collapsible")]
+    collapsible: bool,
+    #[serde(default)]
+    widget_collapsed: bool,
     #[serde(default = "default_widget_visible")]
     widget_visible: bool,
     #[serde(default = "default_settings_pane_open")]
@@ -905,6 +915,8 @@ impl Default for SettingsFile {
             language: None,
             appearance: Appearance::default(),
             last_update_check_unix: None,
+            collapsible: default_collapsible(),
+            widget_collapsed: false,
             widget_visible: true,
             settings_pane_open: default_settings_pane_open(),
             show_tray_icon: default_show_tray_icon(),
@@ -931,6 +943,10 @@ fn default_adaptive_refresh() -> bool {
 
 fn default_poll_interval() -> u32 {
     POLL_15_MIN
+}
+
+fn default_collapsible() -> bool {
+    true
 }
 
 fn default_widget_visible() -> bool {
@@ -1051,6 +1067,7 @@ fn disable_unavailable_startup_providers(
 }
 
 fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
+    settings.widget_collapsed &= settings.collapsible;
     // Preserve the pre-existing widget-icon preference on legacy settings.
     if !settings.show_provider_icons {
         settings.appearance.show_provider_icon = false;
@@ -1133,6 +1150,8 @@ fn persist_state_settings() -> Result<(), String> {
                 .map(|language| language.code().to_string()),
             appearance: s.appearance,
             last_update_check_unix: s.last_update_check_unix,
+            collapsible: s.collapsible,
+            widget_collapsed: s.widget_collapsed,
             widget_visible: s.widget_visible,
             settings_pane_open: s.settings_pane_open,
             show_tray_icon: s.show_tray_icon,
@@ -1783,6 +1802,8 @@ fn place_visual_window(
     tray_offset: i32,
     anchor_left: bool,
 ) -> Option<VisualPlacement> {
+    let collapsed = lock_state().as_ref().is_some_and(|s| s.widget_collapsed);
+    let (tray_offset, anchor_left) = collapse_placement(collapsed, tray_offset, anchor_left);
     let width = total_widget_width();
     let height = sc(WIDGET_HEIGHT);
     let floating_position =
@@ -2997,6 +3018,37 @@ fn is_drag_handle_point(client_x: i32, client_y: i32) -> bool {
         && client_y < divider_top + divider_h
 }
 
+fn point_on_collapse_button(hwnd: HWND, point: POINT) -> bool {
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() { return false; }
+    lock_state().as_ref().is_some_and(|s| {
+        !s.dragging && collapse_hit(collapse_button_rect(client, s.collapsible, s.widget_collapsed), point)
+    })
+}
+
+fn mouse_point(lparam: LPARAM) -> POINT {
+    POINT { x: (lparam.0 as i16) as i32, y: ((lparam.0 >> 16) as i16) as i32 }
+}
+
+fn set_collapse_hover(hwnd: HWND, hovered: bool) {
+    {
+        let mut state = lock_state();
+        let Some(s) = state.as_mut() else { return };
+        if s.collapse_hovered == hovered { return; }
+        s.collapse_hovered = hovered;
+    }
+    if hovered {
+        let mut track = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            ..Default::default()
+        };
+        let _ = unsafe { TrackMouseEvent(&mut track) };
+    }
+    render_layered_to(None);
+}
+
 fn cursor_is_on_drag_handle(hwnd: HWND) -> bool {
     unsafe {
         let mut pt = POINT::default();
@@ -3162,15 +3214,44 @@ fn total_widget_width_for(active_models: i32, language: LanguageId, appearance: 
         + sc(RIGHT_MARGIN)
 }
 
+const COLLAPSE_BUTTON_WIDTH: i32 = 20;
+const COLLAPSED_WIDGET_WIDTH: i32 = 28;
+
+fn widget_width(content: i32, enabled: bool, collapsed: bool) -> i32 {
+    match (enabled, collapsed) {
+        (false, _) => content,
+        (true, true) => sc(COLLAPSED_WIDGET_WIDTH),
+        (true, false) => content + sc(COLLAPSE_BUTTON_WIDTH),
+    }
+}
+
+fn collapse_button_rect(client: RECT, enabled: bool, collapsed: bool) -> Option<RECT> {
+    enabled.then(|| RECT {
+        left: if collapsed { client.left } else { (client.right - sc(COLLAPSE_BUTTON_WIDTH)).max(client.left) },
+        ..client
+    })
+}
+
+fn collapse_hit(rect: Option<RECT>, point: POINT) -> bool {
+    rect.is_some_and(|r| point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom)
+}
+
+fn collapse_placement(collapsed: bool, offset: i32, anchor_left: bool) -> (i32, bool) {
+    if collapsed { (0, false) } else { (offset, anchor_left) }
+}
+
 fn total_widget_width() -> i32 {
     let state = lock_state();
     let Some(s) = state.as_ref() else {
         return total_widget_width_for(1, LanguageId::English, Appearance::default());
     };
+    if s.widget_collapsed {
+        return widget_width(0, s.collapsible, true);
+    }
     let visible = effective_provider_visibility(s);
     let count = visible.iter().filter(|&&on| on).count() as i32;
     let appearance = s.appearance;
-    let reserved = total_widget_width_for(count, s.language, appearance);
+    let reserved = widget_width(total_widget_width_for(count, s.language, appearance), s.collapsible, false);
     if count == 0 || !appearance.is_dark(s.is_dark) || !s.has_poll_result {
         return reserved;
     }
@@ -3510,6 +3591,10 @@ pub fn run() {
                 drag_start_mouse_x: 0,
                 drag_start_client_x: 0,
                 drag_start_offset: 0,
+                collapsible: settings.collapsible,
+                widget_collapsed: settings.widget_collapsed,
+                collapse_hovered: false,
+                collapse_pressed: false,
                 widget_visible: settings.widget_visible,
                 settings_pane_open: settings.settings_pane_open,
             });
@@ -3678,9 +3763,19 @@ fn update_quota_tooltips() {
                     &display[6].weekly_text,
                 ),
             ];
+            let mut button_tip = if s.widget_collapsed {
+                if chinese { "点击展开额度监控" } else { "Click to expand quota monitor" }
+            } else if chinese { "点击收缩到右侧托盘旁" } else { "Collapse next to system tray" }.to_owned();
             for provider_id in s.appearance.provider_order {
                 let (id, visible, name, session, weekly) = tooltip_providers[provider_id.index()];
                 if !visible {
+                    continue;
+                }
+                if s.widget_collapsed {
+                    let short = quota_text::parts(session).0;
+                    let long = quota_text::parts(weekly).0;
+                    button_tip.push_str(&format!("
+{name}: 5h {short} | 7d {long}"));
                     continue;
                 }
                 // Match the compact provider columns used by paint_content,
@@ -3730,6 +3825,12 @@ fn update_quota_tooltips() {
                 ));
                 left += width + s.appearance.provider_spacing.scaled_gap();
             }
+            let mut client = RECT::default();
+            if unsafe { GetClientRect(s.visual_hwnd.to_hwnd(), &mut client) }.is_ok() {
+                if let Some(rect) = collapse_button_rect(client, s.collapsible, s.widget_collapsed) {
+                    regions.push((rect, button_tip));
+                }
+            }
         }
         (
             s.visual_hwnd.to_hwnd(),
@@ -3753,7 +3854,7 @@ fn render_layered_to(target: Option<HWND>) -> bool {
     let (
         hwnd_val,
         is_dark,
-        _embedded,
+        collapse,
         language,
         appearance,
         strings,
@@ -3805,7 +3906,10 @@ fn render_layered_to(target: Option<HWND>) -> bool {
                 (
                     s.visual_hwnd,
                     s.is_dark,
-                    s.embedded,
+                    (s.collapsible, s.widget_collapsed, s.collapse_hovered,
+                        display.iter().zip(visibility).filter(|(_, on)| *on)
+                            .flat_map(|(d, _)| [d.session_percent, d.weekly_percent])
+                            .fold(0.0_f64, f64::max)),
                     s.language,
                     s.appearance,
                     s.language.strings(),
@@ -3974,7 +4078,11 @@ fn render_layered_to(target: Option<HWND>) -> bool {
             &cursor_accent,
             &grok_accent,
             &copilot_accent,
+            collapse.1,
         );
+        if let Some(rect) = collapse_button_rect(client_rect, collapse.0, collapse.1) {
+            draw_collapse_button(mem_dc, rect, appearance.is_dark(is_dark), collapse.1, collapse.2, collapse.3);
+        }
         // GDI drawing may still be queued when we read the DIB directly for
         // alpha processing and pass it to UpdateLayeredWindow.
         let gdi_flush_succeeded = GdiFlush().as_bool();
@@ -4077,6 +4185,51 @@ struct WidgetProvider<'a> {
     accent: &'a Color,
 }
 
+unsafe fn draw_collapse_button(dc: HDC, rect: RECT, dark: bool, collapsed: bool, hovered: bool, used: f64) {
+    if hovered {
+        let inset = sc(2);
+        let area = CreateRoundRectRgn(rect.left + inset, rect.top + sc(4), rect.right - inset + 1, rect.bottom - sc(4) + 1, sc(8), sc(8));
+        let fill = if dark { Color::new(55, 59, 65) } else { Color::new(224, 228, 233) };
+        let brush = CreateSolidBrush(COLORREF(fill.to_colorref()));
+        let _ = FillRgn(dc, area, brush);
+        let _ = DeleteObject(brush);
+        let _ = DeleteObject(area);
+    }
+    let color = match (collapsed, used, dark, hovered) {
+        (true, p, _, _) if p >= 95.0 => Color::new(244, 63, 94),
+        (true, p, _, _) if p >= 80.0 => Color::new(245, 158, 11),
+        (_, _, true, true) => Color::new(250, 251, 253),
+        (_, _, true, false) => Color::new(209, 216, 226),
+        (_, _, false, true) => Color::new(24, 27, 32),
+        _ => Color::new(62, 67, 75),
+    };
+    let glyph = if collapsed { 0xe76b } else { 0xe76c };
+    let _ = SetBkMode(dc, TRANSPARENT);
+    let _ = SetTextColor(dc, COLORREF(color.to_colorref()));
+    for face in [windows::core::w!("Segoe Fluent Icons"), windows::core::w!("Segoe MDL2 Assets")] {
+        let font = CreateFontW(-sc(12), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0 as u32,
+            OUT_TT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, ANTIALIASED_QUALITY.0 as u32, 0, face);
+        if font.is_invalid() { continue; }
+        let old = SelectObject(dc, font);
+        let mut index = 0xffff;
+        let supported = GetGlyphIndicesW(dc, PCWSTR(&glyph), 1, &mut index, 1) == 1 && index != 0xffff;
+        if supported {
+            let mut bounds = rect;
+            DrawTextW(dc, &mut [glyph], &mut bounds, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        }
+        SelectObject(dc, old);
+        let _ = DeleteObject(font);
+        if supported { return; }
+    }
+    let (x, y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+    let dx = if collapsed { -sc(2) } else { sc(2) };
+    let pen = CreatePen(PS_SOLID, sc(1), COLORREF(color.to_colorref()));
+    let old = SelectObject(dc, pen);
+    let _ = Polyline(dc, &[POINT { x: x-dx, y: y-sc(4) }, POINT { x: x+dx, y }, POINT { x: x-dx, y: y+sc(4) }]);
+    SelectObject(dc, old);
+    let _ = DeleteObject(pen);
+}
+
 fn paint_content(
     hdc: HDC,
     width: i32,
@@ -4133,6 +4286,7 @@ fn paint_content(
     cursor_accent: &Color,
     grok_accent: &Color,
     copilot_accent: &Color,
+    button_only: bool,
 ) {
     unsafe {
         let is_dark = appearance.is_dark(is_dark);
@@ -4162,7 +4316,7 @@ fn paint_content(
             let _ = DeleteObject(corner);
             let _ = DeleteObject(surface);
             let _ = DeleteObject(steel);
-        } else if !is_dark {
+        } else if !is_dark && !button_only {
             // Left divider
             let divider_h = sc(25);
             let divider_top = (height - divider_h) / 2;
@@ -4196,6 +4350,8 @@ fn paint_content(
             FillRect(hdc, &right_rect, right_brush);
             let _ = DeleteObject(right_brush);
         }
+
+        if button_only { return; }
 
         let content_x = sc(LEFT_DIVIDER_W) + sc(DIVIDER_RIGHT_MARGIN);
         let row_gap = if height < sc(WIDGET_HEIGHT) {
@@ -4872,7 +5028,7 @@ fn position_at_taskbar_with_save(save_offset: bool) {
     refresh_dpi();
     // Drop the app-state lock before any Win32 call that may synchronously
     // re-enter our window procedure.
-    let (hwnd, embedded, tray_offset, anchor_left, taskbar_hwnd, monitor_device) = {
+    let (hwnd, embedded, tray_offset, anchor_left, collapsed, taskbar_hwnd, monitor_device) = {
         let state = lock_state();
         let s = match state.as_ref() {
             Some(s) => s,
@@ -4889,10 +5045,12 @@ fn position_at_taskbar_with_save(save_offset: bool) {
             s.embedded,
             s.tray_offset,
             s.anchor_left,
+            s.widget_collapsed,
             s.taskbar_hwnd,
             s.effective_monitor_device.clone(),
         )
     };
+    let (tray_offset, anchor_left) = collapse_placement(collapsed, tray_offset, anchor_left);
     let widget_width = total_widget_width();
     let widget_height = sc(WIDGET_HEIGHT);
     let (parent, position, clamped_offset) = if embedded {
@@ -4952,7 +5110,7 @@ fn position_at_taskbar_with_save(save_offset: bool) {
         (None, position, tray_offset.clamp(0, max_offset))
     };
 
-    let offset_changed = if anchor_left {
+    let offset_changed = if collapsed || anchor_left {
         false
     } else {
         let mut state = lock_state();
@@ -5235,7 +5393,7 @@ unsafe extern "system" fn wnd_proc(
     }
     let visual_message = matches!(msg, WM_NOTIFY | WM_PAINT | WM_ERASEBKGND
         | WM_DPICHANGED_MSG | WM_SETCURSOR | WM_LBUTTONDOWN | WM_MOUSEMOVE
-        | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_CAPTURECHANGED);
+        | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_CAPTURECHANGED | WM_MOUSELEAVE);
     if hwnd == visual && !visual_message {
         if matches!(msg, WM_COMMAND | settings_ui::WM_SETTINGS | WM_APP_MONITOR_REFRESH) {
             return SendMessageW(controller, msg, wparam, lparam);
@@ -5439,6 +5597,11 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() && point_on_collapse_button(hwnd, pt) {
+                SetCursor(LoadCursorW(None, IDC_HAND).unwrap_or_default());
+                return LRESULT(1);
+            }
             let is_dragging = {
                 let state = lock_state();
                 state.as_ref().map(|s| s.dragging).unwrap_or(false)
@@ -5458,6 +5621,11 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let client_x = (lparam.0 & 0xFFFF) as i16 as i32;
             let client_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if point_on_collapse_button(hwnd, mouse_point(lparam)) {
+                if let Some(s) = lock_state().as_mut() { s.collapse_pressed = true; }
+                SetCapture(hwnd);
+                return LRESULT(0);
+            }
             if !is_drag_handle_point(client_x, client_y) {
                 return LRESULT(0);
             }
@@ -5466,7 +5634,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = GetCursorPos(&mut pt);
             let mut state = lock_state();
             if let Some(s) = state.as_mut() {
-                if s.anchor_left {
+                if s.anchor_left || s.widget_collapsed {
                     return LRESULT(0);
                 }
                 s.dragging = true;
@@ -5478,7 +5646,16 @@ unsafe extern "system" fn wnd_proc(
             SetCapture(hwnd);
             LRESULT(0)
         }
+        WM_MOUSELEAVE => {
+            set_collapse_hover(hwnd, false);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(s) = lock_state().as_mut() { s.collapse_pressed = false; }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEMOVE => {
+            set_collapse_hover(hwnd, point_on_collapse_button(hwnd, mouse_point(lparam)));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let drag_state = {
@@ -5558,6 +5735,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let pressed = lock_state().as_mut().is_some_and(|s| std::mem::take(&mut s.collapse_pressed));
+            if pressed {
+                let hit = point_on_collapse_button(hwnd, mouse_point(lparam));
+                let _ = ReleaseCapture();
+                if hit { handle_command(controller, IDM_TOGGLE_COLLAPSE); }
+                return LRESULT(0);
+            }
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let drag_result = {
@@ -5814,10 +5998,10 @@ fn show_settings_menu(hwnd: HWND) {
     let Some(_opening_guard) = MenuOpeningGuard::acquire() else {
         return;
     };
-    let (strings, visible) = {
+    let (strings, visible, chinese, collapsible, collapsed) = {
         let state = lock_state();
         let Some(s) = state.as_ref() else { return };
-        (s.language.strings(), s.widget_visible)
+        (s.language.strings(), s.widget_visible, s.language == LanguageId::SimplifiedChinese, s.collapsible, s.widget_collapsed)
     };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -5840,6 +6024,18 @@ fn show_settings_menu(hwnd: HWND) {
                 usize::from(id),
                 PCWSTR::from_raw(text.as_ptr()),
             );
+        }
+        let label = native_interop::wide_str(if chinese { "允许点击收缩" } else { "Collapsible" });
+        let flags = if collapsible { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, flags, usize::from(IDM_TOGGLE_COLLAPSIBLE), PCWSTR(label.as_ptr()));
+        if collapsible && visible {
+            let label = native_interop::wide_str(match (chinese, collapsed) {
+                (true, true) => "展开额度栏",
+                (true, false) => "收缩到右侧",
+                (false, true) => "Expand widget",
+                (false, false) => "Collapse to tray",
+            });
+            let _ = AppendMenuW(menu, MF_STRING, usize::from(IDM_TOGGLE_COLLAPSE), PCWSTR(label.as_ptr()));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         for (id, label) in [
@@ -6623,6 +6819,7 @@ fn widget_preview_image_impl(
             &cursor,
             &grok,
             &copilot,
+            false,
         );
         let _ = GdiFlush();
         // SAFETY: the selected DIB provides byte_count initialized bytes until
@@ -8018,6 +8215,45 @@ fn draw_rounded_shape(hdc: HDC, rect: &RECT, color: &Color, radius: i32, fractio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapse_button_hit_regions() {
+        let client = RECT { left: 0, top: 0, right: 400, bottom: 46 };
+        let expanded = collapse_button_rect(client, true, false);
+        let left = 400 - sc(COLLAPSE_BUTTON_WIDTH);
+        assert!(collapse_hit(expanded, POINT { x: left, y: 45 }));
+        for (x,y) in [(left-1,0), (400,0), (left,-1), (left,46)] {
+            assert!(!collapse_hit(expanded, POINT { x, y }));
+        }
+        assert!(collapse_hit(collapse_button_rect(client, true, true), POINT { x: 0, y: 0 }));
+        assert!(!collapse_hit(collapse_button_rect(client, false, false), POINT { x: 399, y: 1 }));
+    }
+
+    #[test]
+    fn collapse_width_modes() {
+        assert_eq!(widget_width(407, true, false), 407 + sc(20));
+        assert_eq!(widget_width(407, false, false), 407);
+        assert_eq!(widget_width(407, true, true), sc(28));
+    }
+
+    #[test]
+    fn collapse_settings_legacy_and_normalization() {
+        let mut legacy: SettingsFile = serde_json::from_str("{}").unwrap();
+        assert!(legacy.collapsible && !legacy.widget_collapsed);
+        legacy.widget_collapsed = true;
+        let stored = serde_json::to_string(&legacy).unwrap();
+        assert!(normalize_settings(serde_json::from_str(&stored).unwrap()).widget_collapsed);
+        legacy.collapsible = false;
+        assert!(!normalize_settings(legacy).widget_collapsed);
+    }
+
+    #[test]
+    fn collapse_placement_preserves_expanded_anchor() {
+        for saved in [(73, false), (52, true)] {
+            assert_eq!(collapse_placement(true, saved.0, saved.1), (0, false));
+            assert_eq!(collapse_placement(false, saved.0, saved.1), saved);
+        }
+    }
 
     #[test]
     fn tooltip_show_raises_only_the_tooltip_not_its_widget_owner() {
@@ -9985,7 +10221,30 @@ mod tests {
 
 unsafe fn handle_command(hwnd: HWND, id: u16) {
     match id {
-        IDM_RESTORE_WIDGET_DISPLAY => {
+        IDM_TOGGLE_COLLAPSIBLE | IDM_TOGGLE_COLLAPSE | IDM_RESTORE_WIDGET_DISPLAY => {
+            {
+                let mut state = lock_state();
+                let Some(s) = state.as_mut() else { return };
+                match id {
+                    IDM_TOGGLE_COLLAPSIBLE => {
+                        s.collapsible = !s.collapsible;
+                        s.widget_collapsed &= s.collapsible;
+                    }
+                    IDM_TOGGLE_COLLAPSE if s.collapsible && s.widget_visible => s.widget_collapsed = !s.widget_collapsed,
+                    IDM_RESTORE_WIDGET_DISPLAY => {
+                        s.widget_collapsed = false;
+                        s.widget_visible = true;
+                    }
+                    _ => return,
+                }
+                s.collapse_hovered = false;
+                s.collapse_pressed = false;
+            }
+            save_state_settings();
+            position_at_taskbar_without_save();
+            render_layered();
+            if id != IDM_RESTORE_WIDGET_DISPLAY { return; }
+            apply_configured_widget_visibility(hwnd);
             let _ = KillTimer(hwnd, TIMER_MANUAL_WAKE_RECOVERY);
             request_visual_recovery(hwnd, true);
         }
