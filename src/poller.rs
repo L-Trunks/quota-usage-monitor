@@ -1035,7 +1035,7 @@ fn fetch_antigravity_usage_from_endpoint(
     }
 
     let session = fetch_antigravity_model_quota(base_url, token, project.as_deref())?;
-    let weekly = UsageSection::default();
+    let weekly = missing_antigravity_window();
 
     Ok(UsageData {
         session,
@@ -1114,14 +1114,27 @@ fn fetch_antigravity_model_quota(
         }
     };
 
-    best_antigravity_section(response.models.into_iter().filter_map(|(model, info)| {
-        let quota = info.quota_info?;
-        if !is_antigravity_display_model(&model) {
-            return None;
-        }
-        antigravity_section_from_quota(quota)
-    }))
-    .ok_or(PollError::RequestFailed)
+    antigravity_model_section(response).ok_or(PollError::RequestFailed)
+}
+
+fn antigravity_model_section(response: AntigravityModelsResponse) -> Option<UsageSection> {
+    response
+        .models
+        .into_iter()
+        .filter_map(|(model, info)| {
+            if !is_antigravity_display_model(&model) {
+                return None;
+            }
+            let section = antigravity_section_from_quota(info.quota_info?)?;
+            Some((model.starts_with("gemini"), section))
+        })
+        .max_by(|(a_gemini, a), (b_gemini, b)| {
+            a_gemini
+                .cmp(b_gemini)
+                .then_with(|| a.percentage.total_cmp(&b.percentage))
+                .then_with(|| a.resets_at.cmp(&b.resets_at))
+        })
+        .map(|(_, section)| section)
 }
 
 fn fetch_antigravity_quota_summary(
@@ -1159,6 +1172,10 @@ fn fetch_antigravity_quota_summary(
     };
 
     antigravity_usage_from_summary(response).ok_or(PollError::RequestFailed)
+}
+
+fn missing_antigravity_window() -> UsageSection {
+    UsageSection { percentage: f64::NAN, resets_at: None }
 }
 
 fn antigravity_section_from_quota(quota: AntigravityQuotaInfo) -> Option<UsageSection> {
@@ -1199,7 +1216,7 @@ fn antigravity_usage_from_summary(response: AntigravityQuotaSummaryResponse) -> 
 }
 
 fn antigravity_usage_from_summary_group(group: AntigravityQuotaSummaryGroup) -> Option<UsageData> {
-    let mut data = UsageData::default();
+    let mut data = UsageData { session: missing_antigravity_window(), weekly: missing_antigravity_window() };
     let mut has_quota = false;
 
     for bucket in group.buckets.unwrap_or_default() {
@@ -1244,18 +1261,6 @@ fn is_antigravity_gemini_summary_group(group: &AntigravityQuotaSummaryGroup) -> 
                         .is_some_and(|name| name.to_ascii_lowercase().contains("gemini"))
             })
         })
-}
-
-fn best_antigravity_section<I>(sections: I) -> Option<UsageSection>
-where
-    I: IntoIterator<Item = UsageSection>,
-{
-    sections.into_iter().max_by(|a, b| {
-        a.percentage
-            .partial_cmp(&b.percentage)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.resets_at.cmp(&b.resets_at))
-    })
 }
 
 fn is_antigravity_display_model(model: &str) -> bool {
@@ -2770,6 +2775,9 @@ pub fn format_line(
     show_remaining_in_chinese: bool,
     window: UsageWindowKind,
 ) -> String {
+    if !section.percentage.is_finite() {
+        return String::from("--");
+    }
     if show_remaining_in_chinese {
         return format_simplified_chinese_line(section, window);
     }
@@ -4611,6 +4619,46 @@ mod tests {
             format_simplified_chinese_values(97.0, Some(weekly_reset), UsageWindowKind::Weekly,),
             "97%  07/17重置"
         );
+    }
+
+    #[test]
+    fn model_quota_prefers_valid_gemini_and_keeps_the_matching_reset() {
+        let response = serde_json::from_value(serde_json::json!({"models": {
+            "gemini-flash": {"quotaInfo": {"remainingFraction": 1.0}},
+            "gemini-pro": {"quotaInfo": {"remainingFraction": 0.75, "resetTime": "2026-12-05T12:00:00Z"}},
+            "claude": {"quotaInfo": {"remainingFraction": 0.0}}
+        }})).unwrap();
+        let result = antigravity_model_section(response).unwrap();
+        assert_eq!(result.percentage, 25.0);
+        assert_eq!(
+            result.resets_at,
+            parse_iso8601(Some("2026-12-05T12:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn model_quota_falls_back_only_when_gemini_lacks_a_fraction() {
+        let response = serde_json::from_value(serde_json::json!({"models": {
+            "gemini-pro": {"quotaInfo": {}},
+            "unrelated": {"quotaInfo": {"remainingFraction": 0.0}},
+            "claude": {"quotaInfo": {"remainingFraction": 0.5}}
+        }}))
+        .unwrap();
+        assert_eq!(
+            antigravity_model_section(response).unwrap().percentage,
+            50.0
+        );
+    }
+
+    #[test]
+    fn model_quota_weekly_only_does_not_invent_a_full_session() {
+        let group = serde_json::from_value(serde_json::json!({"buckets": [
+            {"window": "weekly", "remainingFraction": 1.0}
+        ]})).unwrap();
+        let data = antigravity_usage_from_summary_group(group).unwrap();
+        let strings = crate::localization::LanguageId::SimplifiedChinese.strings();
+        assert_eq!(format_line(&data.session, strings, true, UsageWindowKind::Session), "--");
+        assert_eq!(format_line(&data.weekly, strings, true, UsageWindowKind::Weekly), "100%");
     }
 
     #[test]
