@@ -26,6 +26,7 @@ const ANTIGRAVITY_ENDPOINTS: &[&str] = &[
     "https://daily-cloudcode-pa.sandbox.googleapis.com",
     "https://cloudcode-pa.googleapis.com",
 ];
+const ANTIGRAVITY_USER_AGENT_FALLBACK: &str = "antigravity/cli/1.5.20 (aidev_client)";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const MODEL_FALLBACK_CHAIN: &[&str] = &["claude-3-haiku-20240307", "claude-haiku-4-5-20251001"];
@@ -185,6 +186,21 @@ struct AntigravityQuotaSummaryBucket {
     remaining_fraction: Option<f64>,
     #[serde(rename = "resetTime")]
     reset_time: Option<String>,
+}
+
+struct AntigravitySummaryUsage {
+    data: UsageData,
+    has_gemini: bool,
+}
+
+impl AntigravitySummaryUsage {
+    fn all_used_zero(&self) -> bool {
+        antigravity_usage_is_all_zero(&self.data)
+    }
+
+    fn is_degenerate(&self) -> bool {
+        !self.has_gemini && self.all_used_zero()
+    }
 }
 
 #[repr(C)]
@@ -1088,6 +1104,51 @@ fn antigravity_credential_watch_signature() -> String {
     )
 }
 
+fn antigravity_user_agent() -> &'static str {
+    static USER_AGENT: OnceLock<String> = OnceLock::new();
+    USER_AGENT.get_or_init(|| {
+        antigravity_user_agent_from_version(antigravity_cli_version().as_deref())
+    })
+}
+
+fn antigravity_user_agent_from_version(version: Option<&str>) -> String {
+    match version {
+        Some(version) if !version.is_empty() => {
+            format!("antigravity/cli/{version} (aidev_client)")
+        }
+        _ => ANTIGRAVITY_USER_AGENT_FALLBACK.to_string(),
+    }
+}
+
+fn antigravity_cli_version() -> Option<String> {
+    let mut child = Command::new("agy")
+        .arg("--version")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = String::new();
+        let result = stdout.take(64 * 1024).read_to_string(&mut output);
+        let _ = sender.send(result.ok().map(|_| output));
+    });
+
+    let timeout = Duration::from_secs(5);
+    if !wait_for_grok_command(&mut child, timeout) {
+        return None;
+    }
+    let output = receiver.recv_timeout(timeout).ok()??;
+    let version = first_grok_version(&output);
+    if let Some(version) = version.as_deref() {
+        diagnose::log(format!("Antigravity CLI reports version {version}"));
+    }
+    version
+}
+
 fn fetch_antigravity_usage(token: &str) -> Result<UsageData, PollError> {
     let mut auth_error = false;
     let mut last_error = PollError::RequestFailed;
@@ -1107,28 +1168,75 @@ fn fetch_antigravity_usage(token: &str) -> Result<UsageData, PollError> {
     }
 }
 
+fn antigravity_project_body(project: Option<&str>) -> serde_json::Value {
+    match project {
+        Some(project) => serde_json::json!({ "project": project }),
+        None => serde_json::json!({}),
+    }
+}
+
 fn fetch_antigravity_usage_from_endpoint(
     base_url: &str,
     token: &str,
 ) -> Result<UsageData, PollError> {
     let project = fetch_antigravity_project(base_url, token)?;
-    if let Some(project) = project.as_deref() {
-        match fetch_antigravity_quota_summary(base_url, token, project) {
-            Ok(data) => return Ok(data),
-            Err(PollError::AuthRequired) => return Err(PollError::AuthRequired),
-            Err(error) => diagnose::log(format!(
+    let summary = match fetch_antigravity_quota_summary(base_url, token, project.as_deref()) {
+        Ok(summary) => Some(summary),
+        Err(PollError::AuthRequired) => return Err(PollError::AuthRequired),
+        Err(error) => {
+            diagnose::log(format!(
                 "Antigravity retrieveUserQuotaSummary failed, falling back to model quota: {error:?}"
-            )),
+            ));
+            None
+        }
+    };
+
+    let mut data = match summary {
+        Some(summary)
+            if summary.has_gemini && !summary.data.session.percentage.is_nan() =>
+        {
+            return Ok(summary.data);
+        }
+        Some(summary) if summary.is_degenerate() => {
+            diagnose::log(
+                "Antigravity quota summary omitted Gemini and reported only full 3P buckets; ignoring it and falling back to model quota",
+            );
+            UsageData {
+                session: missing_antigravity_window(),
+                weekly: missing_antigravity_window(),
+            }
+        }
+        Some(summary) => summary.data,
+        None => UsageData {
+            session: missing_antigravity_window(),
+            weekly: missing_antigravity_window(),
+        },
+    };
+
+    match fetch_antigravity_model_quota(base_url, token, project.as_deref()) {
+        Ok(session) => {
+            merge_antigravity_session(&mut data, session);
+            Ok(data)
+        }
+        Err(PollError::AuthRequired) => Err(PollError::AuthRequired),
+        Err(error) if antigravity_usage_is_missing(&data) => Err(error),
+        Err(error) => {
+            diagnose::log(format!(
+                "Antigravity fetchAvailableModels failed after a partial summary: {error:?}"
+            ));
+            Ok(data)
         }
     }
+}
 
-    let session = fetch_antigravity_model_quota(base_url, token, project.as_deref())?;
-    let weekly = missing_antigravity_window();
+fn merge_antigravity_session(data: &mut UsageData, session: UsageSection) {
+    if data.session.percentage.is_nan() || session.percentage > data.session.percentage {
+        data.session = session;
+    }
+}
 
-    Ok(UsageData {
-        session,
-        weekly,
-    })
+fn antigravity_usage_is_missing(data: &UsageData) -> bool {
+    data.session.percentage.is_nan() && data.weekly.percentage.is_nan()
 }
 
 fn fetch_antigravity_project(base_url: &str, token: &str) -> Result<Option<String>, PollError> {
@@ -1143,7 +1251,7 @@ fn fetch_antigravity_project(base_url: &str, token: &str) -> Result<Option<Strin
         .post(&format!("{base_url}/v1internal:loadCodeAssist"))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
-        .set("User-Agent", "antigravity")
+        .set("User-Agent", antigravity_user_agent())
         .send_json(&body)
     {
         Ok(resp) => resp,
@@ -1171,16 +1279,13 @@ fn fetch_antigravity_model_quota(
     project: Option<&str>,
 ) -> Result<UsageSection, PollError> {
     let agent = build_agent()?;
-    let body = match project {
-        Some(project) => serde_json::json!({ "project": project }),
-        None => serde_json::json!({}),
-    };
+    let body = antigravity_project_body(project);
 
     let resp = match agent
         .post(&format!("{base_url}/v1internal:fetchAvailableModels"))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
-        .set("User-Agent", "antigravity")
+        .set("User-Agent", antigravity_user_agent())
         .send_json(&body)
     {
         Ok(resp) => resp,
@@ -1217,9 +1322,9 @@ fn antigravity_model_section(response: AntigravityModelsResponse) -> Option<Usag
             Some((model.starts_with("gemini"), section))
         })
         .max_by(|(a_gemini, a), (b_gemini, b)| {
-            a_gemini
-                .cmp(b_gemini)
-                .then_with(|| a.percentage.total_cmp(&b.percentage))
+            a.percentage
+                .total_cmp(&b.percentage)
+                .then_with(|| a_gemini.cmp(b_gemini))
                 .then_with(|| a.resets_at.cmp(&b.resets_at))
         })
         .map(|(_, section)| section)
@@ -1228,16 +1333,16 @@ fn antigravity_model_section(response: AntigravityModelsResponse) -> Option<Usag
 fn fetch_antigravity_quota_summary(
     base_url: &str,
     token: &str,
-    project: &str,
-) -> Result<UsageData, PollError> {
+    project: Option<&str>,
+) -> Result<AntigravitySummaryUsage, PollError> {
     let agent = build_agent()?;
-    let body = serde_json::json!({ "project": project });
+    let body = antigravity_project_body(project);
 
     let resp = match agent
         .post(&format!("{base_url}/v1internal:retrieveUserQuotaSummary"))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
-        .set("User-Agent", "antigravity")
+        .set("User-Agent", antigravity_user_agent())
         .send_json(&body)
     {
         Ok(resp) => resp,
@@ -1284,48 +1389,88 @@ fn antigravity_section_from_summary_bucket(
     })
 }
 
-fn antigravity_usage_from_summary(response: AntigravityQuotaSummaryResponse) -> Option<UsageData> {
-    let mut fallback = None;
+fn antigravity_usage_from_summary(
+    response: AntigravityQuotaSummaryResponse,
+) -> Option<AntigravitySummaryUsage> {
+    let mut session = None;
+    let mut weekly = None;
+    let mut has_gemini = false;
 
     for group in response.groups.unwrap_or_default() {
-        let is_gemini = is_antigravity_gemini_summary_group(&group);
-        let usage = antigravity_usage_from_summary_group(group);
-
-        if is_gemini && usage.is_some() {
-            return usage;
+        if is_antigravity_gemini_summary_group(&group) {
+            has_gemini = true;
         }
 
-        if fallback.is_none() {
-            fallback = usage;
+        for bucket in group.buckets.unwrap_or_default() {
+            let Some(section) = antigravity_section_from_summary_bucket(&bucket) else {
+                continue;
+            };
+
+            match bucket.window.as_deref() {
+                Some(window) if window.eq_ignore_ascii_case("5h") => {
+                    retain_worst_antigravity_section(&mut session, section);
+                }
+                Some(window) if window.eq_ignore_ascii_case("weekly") => {
+                    retain_worst_antigravity_section(&mut weekly, section);
+                }
+                _ => {}
+            }
         }
     }
 
-    fallback
+    if session.is_none() && weekly.is_none() {
+        return None;
+    }
+
+    Some(AntigravitySummaryUsage {
+        data: UsageData {
+            session: session.unwrap_or_else(missing_antigravity_window),
+            weekly: weekly.unwrap_or_else(missing_antigravity_window),
+        },
+        has_gemini,
+    })
 }
 
+#[cfg(test)]
 fn antigravity_usage_from_summary_group(group: AntigravityQuotaSummaryGroup) -> Option<UsageData> {
-    let mut data = UsageData { session: missing_antigravity_window(), weekly: missing_antigravity_window() };
-    let mut has_quota = false;
+    antigravity_usage_from_summary(AntigravityQuotaSummaryResponse {
+        groups: Some(vec![group]),
+    })
+    .map(|usage| usage.data)
+}
 
-    for bucket in group.buckets.unwrap_or_default() {
-        let Some(section) = antigravity_section_from_summary_bucket(&bucket) else {
+fn retain_worst_antigravity_section(
+    current: &mut Option<UsageSection>,
+    candidate: UsageSection,
+) {
+    let replace = match current {
+        None => true,
+        Some(existing) => {
+            candidate.percentage > existing.percentage
+                || (candidate.percentage == existing.percentage
+                    && candidate.resets_at.is_some()
+                    && existing.resets_at.is_none())
+        }
+    };
+    if replace {
+        *current = Some(candidate);
+    }
+}
+
+fn antigravity_usage_is_all_zero(data: &UsageData) -> bool {
+    let mut has_window = false;
+
+    for section in [&data.session, &data.weekly] {
+        if section.percentage.is_nan() {
             continue;
-        };
-
-        match bucket.window.as_deref() {
-            Some(window) if window.eq_ignore_ascii_case("5h") => {
-                data.session = section;
-                has_quota = true;
-            }
-            Some(window) if window.eq_ignore_ascii_case("weekly") => {
-                data.weekly = section;
-                has_quota = true;
-            }
-            _ => {}
+        }
+        has_window = true;
+        if section.percentage > 0.0 {
+            return false;
         }
     }
 
-    has_quota.then_some(data)
+    has_window
 }
 
 fn is_antigravity_gemini_summary_group(group: &AntigravityQuotaSummaryGroup) -> bool {
@@ -4718,14 +4863,25 @@ mod tests {
     }
 
     #[test]
-    fn model_quota_prefers_valid_gemini_and_keeps_the_matching_reset() {
+    fn model_quota_takes_the_most_used_display_model() {
         let response = serde_json::from_value(serde_json::json!({"models": {
             "gemini-flash": {"quotaInfo": {"remainingFraction": 1.0}},
             "gemini-pro": {"quotaInfo": {"remainingFraction": 0.75, "resetTime": "2026-12-05T12:00:00Z"}},
             "claude": {"quotaInfo": {"remainingFraction": 0.0}}
         }})).unwrap();
         let result = antigravity_model_section(response).unwrap();
-        assert_eq!(result.percentage, 25.0);
+        assert_eq!(result.percentage, 100.0);
+        assert!(result.resets_at.is_none());
+    }
+
+    #[test]
+    fn model_quota_uses_gemini_as_the_tie_breaker() {
+        let response = serde_json::from_value(serde_json::json!({"models": {
+            "gemini-pro": {"quotaInfo": {"remainingFraction": 0.5, "resetTime": "2026-12-05T12:00:00Z"}},
+            "claude": {"quotaInfo": {"remainingFraction": 0.5, "resetTime": "2026-12-06T12:00:00Z"}}
+        }})).unwrap();
+        let result = antigravity_model_section(response).unwrap();
+        assert_eq!(result.percentage, 50.0);
         assert_eq!(
             result.resets_at,
             parse_iso8601(Some("2026-12-05T12:00:00Z"))
@@ -4807,9 +4963,211 @@ mod tests {
         let usage =
             antigravity_usage_from_summary(response).expect("Gemini quota should be selected");
 
-        assert!((usage.weekly.percentage - 0.695705).abs() < 0.000001);
-        assert!((usage.session.percentage - 4.17425).abs() < 0.000001);
-        assert!(usage.weekly.resets_at.is_some());
-        assert!(usage.session.resets_at.is_some());
+        assert!(usage.has_gemini);
+        assert!((usage.data.weekly.percentage - 0.695705).abs() < 0.000001);
+        assert!((usage.data.session.percentage - 4.17425).abs() < 0.000001);
+        assert!(usage.data.weekly.resets_at.is_some());
+        assert!(usage.data.session.resets_at.is_some());
+    }
+
+    #[test]
+    fn antigravity_summary_takes_the_worst_window_across_gemini_and_3p() {
+        let response: AntigravityQuotaSummaryResponse = serde_json::from_str(
+            r#"{
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.9},
+                            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.8}
+                        ]
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.5},
+                            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1}
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let usage = antigravity_usage_from_summary(response).unwrap();
+        assert!(usage.has_gemini);
+        assert!((usage.data.weekly.percentage - 50.0).abs() < 0.000001);
+        assert!((usage.data.session.percentage - 20.0).abs() < 0.000001);
+    }
+
+    #[test]
+    fn antigravity_summary_takes_the_worst_bucket_within_one_window() {
+        let response: AntigravityQuotaSummaryResponse = serde_json::from_str(
+            r#"{
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 0.95,
+                                "resetTime": "2026-12-13T08:41:15Z"
+                            },
+                            {
+                                "bucketId": "gemini-argon-wtu-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 0.4,
+                                "resetTime": "2026-12-12T08:41:15Z"
+                            },
+                            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.7}
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let usage = antigravity_usage_from_summary(response).unwrap();
+        assert!(usage.has_gemini);
+        assert!((usage.data.weekly.percentage - 60.0).abs() < 0.000001);
+        assert_eq!(
+            usage.data.weekly.resets_at,
+            parse_iso8601(Some("2026-12-12T08:41:15Z"))
+        );
+        assert!((usage.data.session.percentage - 30.0).abs() < 0.000001);
+    }
+
+    #[test]
+    fn antigravity_summary_without_gemini_and_full_3p_is_marked_degenerate() {
+        let response: AntigravityQuotaSummaryResponse = serde_json::from_str(
+            r#"{
+                "groups": [
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1, "resetTime": ""},
+                            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1, "resetTime": ""}
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let usage = antigravity_usage_from_summary(response).expect("summary has valid buckets");
+        assert!(!usage.has_gemini);
+        assert_eq!(usage.data.session.percentage, 0.0);
+        assert_eq!(usage.data.weekly.percentage, 0.0);
+        assert!(usage.is_degenerate());
+        assert!(usage.all_used_zero());
+    }
+
+    #[test]
+    fn antigravity_summary_without_gemini_and_real_usage_is_not_degenerate() {
+        let response: AntigravityQuotaSummaryResponse = serde_json::from_str(
+            r#"{
+                "groups": [
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.5},
+                            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.75}
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let usage = antigravity_usage_from_summary(response).unwrap();
+        assert!(!usage.has_gemini);
+        assert!(!usage.is_degenerate());
+        assert!((usage.data.weekly.percentage - 50.0).abs() < 0.000001);
+        assert!((usage.data.session.percentage - 25.0).abs() < 0.000001);
+    }
+
+    #[test]
+    fn antigravity_summary_keeps_the_reset_when_worst_percentages_tie() {
+        let response: AntigravityQuotaSummaryResponse = serde_json::from_str(
+            r#"{
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.5},
+                            {
+                                "bucketId": "gemini-argon-5h",
+                                "window": "5h",
+                                "remainingFraction": 0.5,
+                                "resetTime": "2026-12-08T13:20:18Z"
+                            }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let usage = antigravity_usage_from_summary(response).unwrap();
+        assert_eq!(
+            usage.data.session.resets_at,
+            parse_iso8601(Some("2026-12-08T13:20:18Z"))
+        );
+    }
+
+    #[test]
+    fn antigravity_model_session_only_replaces_a_lower_summary_value() {
+        let mut data = UsageData {
+            session: UsageSection {
+                percentage: 10.0,
+                resets_at: None,
+            },
+            weekly: missing_antigravity_window(),
+        };
+        merge_antigravity_session(
+            &mut data,
+            UsageSection {
+                percentage: 5.0,
+                resets_at: None,
+            },
+        );
+        assert_eq!(data.session.percentage, 10.0);
+        merge_antigravity_session(
+            &mut data,
+            UsageSection {
+                percentage: 31.5,
+                resets_at: None,
+            },
+        );
+        assert_eq!(data.session.percentage, 31.5);
+    }
+
+    #[test]
+    fn antigravity_summary_body_is_empty_without_a_project() {
+        assert_eq!(
+            antigravity_project_body(None),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            antigravity_project_body(Some("project-id")),
+            serde_json::json!({"project": "project-id"})
+        );
+    }
+
+    #[test]
+    fn antigravity_user_agent_is_versioned_and_falls_back_safely() {
+        assert_eq!(
+            antigravity_user_agent_from_version(Some("1.5.20")),
+            "antigravity/cli/1.5.20 (aidev_client)"
+        );
+        assert_eq!(
+            antigravity_user_agent_from_version(None),
+            "antigravity/cli/1.5.20 (aidev_client)"
+        );
+        assert_eq!(
+            antigravity_user_agent_from_version(Some("")),
+            "antigravity/cli/1.5.20 (aidev_client)"
+        );
     }
 }
