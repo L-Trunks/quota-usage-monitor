@@ -5,6 +5,25 @@
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+                <ResourceDictionary>
+                    <ResourceDictionary.ThemeDictionaries>
+                        <ResourceDictionary x:Key="Default">
+                            <SolidColorBrush x:Key="ComboBoxDropDownBackground" Color="#FF2C2C2C" />
+                            <SolidColorBrush x:Key="FlyoutPresenterBackground" Color="#FF2C2C2C" />
+                            <SolidColorBrush x:Key="ToolTipBackgroundBrush" Color="#FF2C2C2C" />
+                        </ResourceDictionary>
+                        <ResourceDictionary x:Key="Light">
+                            <SolidColorBrush x:Key="ComboBoxDropDownBackground" Color="#FFF9F9F9" />
+                            <SolidColorBrush x:Key="FlyoutPresenterBackground" Color="#FFF9F9F9" />
+                            <SolidColorBrush x:Key="ToolTipBackgroundBrush" Color="#FFF9F9F9" />
+                        </ResourceDictionary>
+                        <ResourceDictionary x:Key="HighContrast">
+                            <SolidColorBrush x:Key="ComboBoxDropDownBackground" Color="{ThemeResource SystemColorWindowColor}" />
+                            <SolidColorBrush x:Key="FlyoutPresenterBackground" Color="{ThemeResource SystemColorWindowColor}" />
+                            <SolidColorBrush x:Key="ToolTipBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                        </ResourceDictionary>
+                    </ResourceDictionary.ThemeDictionaries>
+                </ResourceDictionary>
             </ResourceDictionary.MergedDictionaries>
         </ResourceDictionary>
     </Application.Resources>
