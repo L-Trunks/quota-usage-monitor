@@ -18,7 +18,7 @@
                             <SolidColorBrush x:Key="ToolTipBackgroundBrush" Color="#FFF9F9F9" />
                         </ResourceDictionary>
                         <ResourceDictionary x:Key="HighContrast">
-                            <SolidColorBrush x:Key="ComboBoxDropDownBackground" Color="{ThemeResource SystemColorWindowColor}" />
+                            <SolidColorBrush x:Key="ComboBoxDropDownBackground" Color="{ThemeResource SystemColorButtonFaceColor}" />
                             <SolidColorBrush x:Key="FlyoutPresenterBackground" Color="{ThemeResource SystemColorWindowColor}" />
                             <SolidColorBrush x:Key="ToolTipBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}" />
                         </ResourceDictionary>

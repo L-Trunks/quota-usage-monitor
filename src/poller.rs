@@ -14,7 +14,7 @@ use std::os::windows::process::CommandExt;
 
 use crate::diagnose;
 use crate::localization::Strings;
-use crate::models::{UsageData, UsageSection};
+use crate::models::{QuotaGroup, UsageData, UsageSection};
 use crate::native_interop;
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -62,15 +62,14 @@ impl PollError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CredentialWatchMode {
-    ActiveSource,
-    AllSources,
-    Antigravity,
-    Codex,
-}
-
 pub type CredentialWatchSnapshot = Vec<String>;
+
+#[derive(Default)]
+pub struct PollContext {
+    pub credentials: CredentialWatchSnapshot,
+    pub retry_after_ms: Option<u32>,
+    pub rate_limited: bool,
+}
 
 /// Local credential presence only; this never probes provider endpoints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -190,17 +189,7 @@ struct AntigravityQuotaSummaryBucket {
 
 struct AntigravitySummaryUsage {
     data: UsageData,
-    has_gemini: bool,
-}
-
-impl AntigravitySummaryUsage {
-    fn all_used_zero(&self) -> bool {
-        antigravity_usage_is_all_zero(&self.data)
-    }
-
-    fn is_degenerate(&self) -> bool {
-        !self.has_gemini && self.all_used_zero()
-    }
+    has_gemini_session: bool,
 }
 
 #[repr(C)]
@@ -236,15 +225,15 @@ extern "system" {
     fn CredFree(buffer: *mut c_void);
 }
 
-pub fn poll_provider(id: usize) -> Result<UsageData, PollError> {
+pub fn poll_provider(id: usize, context: &mut PollContext) -> Result<UsageData, PollError> {
     match id {
-        0 => poll_claude_code(),
-        1 => poll_codex(),
-        2 => poll_antigravity(),
-        3 => poll_opencode(),
-        4 => poll_cursor(),
-        5 => poll_grok(),
-        6 => poll_copilot(),
+        0 => poll_claude_code(context),
+        1 => poll_codex(context),
+        2 => poll_antigravity(context),
+        3 => poll_opencode(context),
+        4 => poll_cursor(context),
+        5 => poll_grok(context),
+        6 => poll_copilot(context),
         _ => Err(PollError::RequestFailed),
     }
 }
@@ -358,7 +347,7 @@ fn run_credential_probe_wsl(
     result.map(Some)
 }
 
-fn poll_claude_code() -> Result<UsageData, PollError> {
+fn poll_claude_code(context: &mut PollContext) -> Result<UsageData, PollError> {
     let creds = match read_first_credentials() {
         Some(c) => c,
         None => {
@@ -367,12 +356,14 @@ fn poll_claude_code() -> Result<UsageData, PollError> {
         }
     };
 
+    context.credentials = vec![claude_credential_fingerprint(&creds)];
     let creds = refresh_or_fallback(creds)?;
+    context.credentials[0] = claude_credential_fingerprint(&creds);
 
-    fetch_usage_with_fallback(&creds.access_token)
+    fetch_usage_with_fallback(&creds.access_token, context)
 }
 
-fn poll_codex() -> Result<UsageData, PollError> {
+fn poll_codex(context: &mut PollContext) -> Result<UsageData, PollError> {
     let creds = match read_codex_credentials() {
         Some(creds) => creds,
         None => {
@@ -381,18 +372,20 @@ fn poll_codex() -> Result<UsageData, PollError> {
         }
     };
 
+    context.credentials = vec![codex_credential_fingerprint(&creds)];
     match fetch_codex_usage(&creds.access_token, creds.account_id.as_deref()) {
         Ok(data) => Ok(data),
         Err(PollError::AuthRequired) => {
             cli_refresh_codex_token();
             let refreshed = read_codex_credentials().ok_or(PollError::TokenExpired)?;
+            context.credentials[0] = codex_credential_fingerprint(&refreshed);
             fetch_codex_usage(&refreshed.access_token, refreshed.account_id.as_deref())
         }
         Err(error) => Err(error),
     }
 }
 
-fn poll_antigravity() -> Result<UsageData, PollError> {
+fn poll_antigravity(context: &mut PollContext) -> Result<UsageData, PollError> {
     let creds = match read_antigravity_credentials() {
         Some(creds) => creds,
         None => {
@@ -401,6 +394,7 @@ fn poll_antigravity() -> Result<UsageData, PollError> {
         }
     };
 
+    context.credentials = vec![credential_fingerprint(&creds.access_token)];
     fetch_antigravity_usage(&creds.access_token)
 }
 
@@ -436,7 +430,6 @@ fn cli_refresh_token(source: &CredentialSource) {
     match source {
         CredentialSource::Windows(_) => cli_refresh_windows_token(),
         CredentialSource::Wsl { distro } => cli_refresh_wsl_token(distro),
-        CredentialSource::File(_) => {}
     }
 }
 
@@ -702,59 +695,50 @@ fn classify_ureq_error(error: &ureq::Error) -> PollError {
     }
 }
 
-pub fn credential_watch_snapshot(mode: CredentialWatchMode) -> CredentialWatchSnapshot {
-    if mode == CredentialWatchMode::Codex {
-        return codex_auth_path()
-            .map(|p| vec![windows_credential_watch_signature(&p)])
-            .unwrap_or_default();
-    }
-    if mode == CredentialWatchMode::Antigravity {
-        return vec![antigravity_credential_watch_signature()];
-    }
-
-    let sources = match mode {
-        CredentialWatchMode::ActiveSource => read_first_credentials()
-            .map(|creds| vec![creds.source])
-            .unwrap_or_else(all_known_credential_sources),
-        CredentialWatchMode::AllSources => all_known_credential_sources(),
-        CredentialWatchMode::Antigravity | CredentialWatchMode::Codex => unreachable!(),
-    };
-
-    let mut snapshot: CredentialWatchSnapshot = sources
-        .into_iter()
-        .filter_map(|source| credential_watch_signature(&source))
-        .collect();
-    snapshot.sort();
-    snapshot.dedup();
-    snapshot
+pub fn credential_watch_snapshot(id: usize) -> CredentialWatchSnapshot {
+    match id {
+        0 => current_claude_fingerprint(),
+        1 => read_codex_credentials().as_ref().map(codex_credential_fingerprint),
+        2 => read_antigravity_credentials().map(|c| credential_fingerprint(c.access_token)),
+        3 => read_opencode_credentials().as_ref().map(opencode_credential_fingerprint),
+        4 => read_cursor_session_cookie().map(credential_fingerprint),
+        5 => grok_auth_path().and_then(|path| read_grok_session(&path))
+            .as_ref().map(grok_credential_fingerprint),
+        6 => return copilot_token_candidates().iter().map(|c| credential_fingerprint(&c.token)).collect(),
+        _ => None,
+    }.into_iter().collect()
 }
 
-fn all_known_credential_sources() -> Vec<CredentialSource> {
-    let mut sources = Vec::new();
-    if let Some(source) = windows_credential_source() {
-        sources.push(source);
+fn credential_fingerprint(value: impl Hash) -> String {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn claude_credential_fingerprint(creds: &Credentials) -> String {
+    credential_fingerprint((&creds.source, &creds.access_token, creds.expires_at))
+}
+
+fn current_claude_fingerprint() -> Option<String> {
+    let mut creds = read_first_credentials()?;
+    let first = claude_credential_fingerprint(&creds);
+    while is_token_expired(creds.expires_at) {
+        let Some(next) = read_next_credentials_after(&creds.source) else { return Some(first) };
+        creds = next;
     }
-    for distro in list_wsl_distros() {
-        sources.push(CredentialSource::Wsl { distro });
-    }
-    // New-provider credential files are watched for changes (login, token
-    // refresh, logout) so polls react to them. They never participate in
-    // Claude credential parsing or rotation. Copilot credentials live in
-    // Windows Credential Manager and environment variables, neither of which
-    // is a watchable file, so Copilot stays unwatched.
-    for path in opencode_config_paths() {
-        sources.push(CredentialSource::File(path));
-    }
-    if let Some(path) = opencode_db_path() {
-        sources.push(CredentialSource::File(path));
-    }
-    if let Some(path) = grok_auth_path() {
-        sources.push(CredentialSource::File(path));
-    }
-    if let Some(path) = cursor_state_db_path() {
-        sources.push(CredentialSource::File(path));
-    }
-    sources
+    Some(claude_credential_fingerprint(&creds))
+}
+
+fn codex_credential_fingerprint(creds: &CodexTokenData) -> String {
+    credential_fingerprint((&creds.access_token, &creds.account_id))
+}
+
+fn opencode_credential_fingerprint(creds: &OpenCodeCredentials) -> String {
+    credential_fingerprint((&creds.auth, &creds.workspace_id))
+}
+
+fn grok_credential_fingerprint(creds: &GrokSession) -> String {
+    credential_fingerprint((&creds.access_token, &creds.user_id, creds.can_refresh))
 }
 
 fn windows_credential_source() -> Option<CredentialSource> {
@@ -773,97 +757,62 @@ fn windows_credentials_path_from(
     Some(directory.join(".credentials.json"))
 }
 
-fn credential_watch_signature(source: &CredentialSource) -> Option<String> {
-    match source {
-        CredentialSource::Windows(path) => Some(windows_credential_watch_signature(path)),
-        CredentialSource::Wsl { distro } => wsl_credential_watch_signature(distro),
-        CredentialSource::File(path) => Some(file_credential_watch_signature(path)),
-    }
+fn fetch_usage_with_fallback(token: &str, context: &mut PollContext) -> Result<UsageData, PollError> {
+    let primary = try_usage_endpoint(token, context)?;
+    resolve_claude_usage(primary, context, |context| fetch_usage_via_messages(token, context))
 }
 
-fn file_credential_watch_signature(path: &PathBuf) -> String {
-    path_watch_signature("file", path)
-}
-
-fn path_watch_signature(prefix: &str, path: &PathBuf) -> String {
-    let key = format!("{prefix}:{}", path.display());
-    match std::fs::metadata(path) {
-        Ok(metadata) => {
-            let modified = metadata
-                .modified()
-                .ok()
-                .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-                .map(|value| value.as_nanos())
-                .unwrap_or(0);
-            format!("{key}|present|{}|{modified}", metadata.len())
-        }
-        Err(_) => format!("{key}|missing"),
-    }
-}
-
-fn windows_credential_watch_signature(path: &PathBuf) -> String {
-    path_watch_signature("win", path)
-}
-
-fn wsl_credential_watch_signature(distro: &str) -> Option<String> {
-    let output = run_with_timeout(
-        Command::new("wsl.exe")
-            .arg("-d")
-            .arg(distro)
-            .arg("--")
-            .arg("sh")
-            .arg("-lc")
-            .arg(
-                "if [ -f ~/.claude/.credentials.json ]; then \
-                 stat -c 'present|%s|%Y' ~/.claude/.credentials.json; \
-                 else echo missing; fi",
-            )
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null()),
-        Duration::from_secs(5),
-    )?;
-
-    let state = if output.status.success() {
-        decode_wsl_text(&output.stdout).trim().to_string()
-    } else {
-        format!("status-{}", output.status)
-    };
-
-    Some(format!("wsl:{distro}|{state}"))
-}
-
-fn fetch_usage_with_fallback(token: &str) -> Result<UsageData, PollError> {
-    // Try the dedicated usage endpoint first
-    match try_usage_endpoint(token)? {
-        Some(data) => {
-            // If reset timers are missing, fill them in from the Messages API
-            if data.session.resets_at.is_none() || data.weekly.resets_at.is_none() {
-                if let Ok(fallback) = fetch_usage_via_messages(token) {
-                    let mut merged = data;
-                    if merged.session.resets_at.is_none() {
-                        merged.session.resets_at = fallback.session.resets_at;
-                    }
-                    if merged.weekly.resets_at.is_none() {
-                        merged.weekly.resets_at = fallback.weekly.resets_at;
-                    }
-                    return Ok(merged);
-                }
+fn resolve_claude_usage(
+    primary: Option<UsageData>,
+    context: &mut PollContext,
+    fetch_messages: impl FnOnce(&mut PollContext) -> Result<UsageData, PollError>,
+) -> Result<UsageData, PollError> {
+    if let Some(mut data) = primary {
+        if !context.rate_limited
+            && [&data.session, &data.weekly].iter().any(|section| {
+                !section.percentage.is_finite() || section.resets_at.is_none()
+            })
+        {
+            match fetch_messages(context) {
+                Ok(fallback) => fill_claude_windows(&mut data, fallback),
+                Err(error) if !has_claude_quota(&data) => return Err(error),
+                Err(_) => {}
             }
+        }
+        if has_claude_quota(&data) {
             return Ok(data);
         }
-        None => {}
+        return Err(if context.rate_limited {
+            PollError::RateLimited(context.retry_after_ms)
+        } else {
+            PollError::RequestFailed
+        });
     }
 
-    // Fall back to Messages API with rate limit headers
-    let result = fetch_usage_via_messages(token);
-    if result.is_err() {
-        diagnose::log("usage endpoint and Messages API fallback both failed");
+    let data = fetch_messages(context)?;
+    if has_claude_quota(&data) {
+        Ok(data)
+    } else if context.rate_limited {
+        Err(PollError::RateLimited(context.retry_after_ms))
+    } else {
+        Err(PollError::RequestFailed)
     }
-    result
 }
 
-fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
+fn fill_claude_windows(data: &mut UsageData, fallback: UsageData) {
+    for (current, extra) in [(&mut data.session, fallback.session), (&mut data.weekly, fallback.weekly)] {
+        if !current.percentage.is_finite() {
+            current.percentage = extra.percentage;
+        }
+        current.resets_at = current.resets_at.or(extra.resets_at);
+    }
+}
+
+fn has_claude_quota(data: &UsageData) -> bool {
+    data.session.percentage.is_finite() || data.weekly.percentage.is_finite()
+}
+
+fn try_usage_endpoint(token: &str, context: &mut PollContext) -> Result<Option<UsageData>, PollError> {
     let agent = build_agent()?;
 
     let resp = match agent
@@ -879,7 +828,9 @@ fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
             ));
             return Err(PollError::AuthRequired);
         }
-        Err(error @ ureq::Error::Status(429, _)) => return Err(classify_ureq_error(&error)),
+        Err(ureq::Error::Status(429, response)) => {
+            return claude_header_usage(&response, context, SystemTime::now()).transpose();
+        }
         Err(_) => return Ok(None),
     };
 
@@ -888,6 +839,8 @@ fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
         Err(_) => return Ok(None),
     };
     let mut data = UsageData::default();
+    data.session.percentage = f64::NAN;
+    data.weekly.percentage = f64::NAN;
 
     if let Some(bucket) = &response.five_hour {
         data.session.percentage = bucket.utilization;
@@ -902,9 +855,10 @@ fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
     Ok(Some(data))
 }
 
-fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
+fn fetch_usage_via_messages(token: &str, context: &mut PollContext) -> Result<UsageData, PollError> {
     let agent = build_agent()?;
     let mut last_error = PollError::RequestFailed;
+    let mut partial = None;
 
     for model in MODEL_FALLBACK_CHAIN {
         let body = serde_json::json!({
@@ -928,17 +882,7 @@ fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
                 return Err(PollError::AuthRequired);
             }
             Err(ureq::Error::Status(code, resp)) => {
-                last_error =
-                    if code == 429 {
-                        PollError::RateLimited(resp.header("Retry-After").and_then(|value| {
-                            crate::retry_after::delay_ms(value, SystemTime::now())
-                        }))
-                    } else {
-                        classify_http_status(code)
-                    };
-                if matches!(last_error, PollError::RateLimited(_)) {
-                    return Err(last_error);
-                }
+                last_error = classify_http_status(code);
                 resp
             }
             Err(error) => {
@@ -947,16 +891,43 @@ fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
             }
         };
 
-        let h5 = response.header("anthropic-ratelimit-unified-5h-utilization");
-        let h7 = response.header("anthropic-ratelimit-unified-7d-utilization");
-        let hs = response.header("anthropic-ratelimit-unified-status");
-
-        if h5.is_some() || h7.is_some() || hs.is_some() {
-            return Ok(parse_rate_limit_headers(&response));
+        match claude_header_usage(&response, context, SystemTime::now()) {
+            Some(Ok(mut data)) => {
+                if let Some(previous) = partial.take() {
+                    fill_claude_windows(&mut data, previous);
+                }
+                if context.rate_limited || has_claude_quota(&data) {
+                    return Ok(data);
+                }
+                partial = Some(data);
+            }
+            Some(Err(error)) => return partial.ok_or(error),
+            None => {}
         }
     }
 
-    Err(last_error)
+    partial.ok_or(last_error)
+}
+
+fn claude_header_usage(
+    response: &ureq::Response,
+    context: &mut PollContext,
+    now: SystemTime,
+) -> Option<Result<UsageData, PollError>> {
+    let rate_limited = response.status() == 429;
+    if rate_limited {
+        context.rate_limited = true;
+        context.retry_after_ms = response.header("Retry-After")
+            .and_then(|value| crate::retry_after::delay_ms(value, now));
+    }
+    let data = parse_rate_limit_headers(response);
+    if has_claude_quota(&data) || data.session.resets_at.is_some() || data.weekly.resets_at.is_some() {
+        Some(Ok(data))
+    } else if rate_limited {
+        Some(Err(PollError::RateLimited(context.retry_after_ms)))
+    } else {
+        None
+    }
 }
 
 fn parse_rate_limit_headers(response: &ureq::Response) -> UsageData {
@@ -976,21 +947,16 @@ fn parse_rate_limit_headers(response: &ureq::Response) -> UsageData {
         "anthropic-ratelimit-unified-7d-reset",
     ));
 
-    let overall_reset = get_header_i64(response, "anthropic-ratelimit-unified-reset");
-
-    if data.session.percentage == 0.0 && data.weekly.percentage == 0.0 {
-        let status = response.header("anthropic-ratelimit-unified-status");
-        if status == Some("rejected") {
-            let claim = response.header("anthropic-ratelimit-unified-representative-claim");
-            match claim {
-                Some("five_hour") => data.session.percentage = 100.0,
-                Some("seven_day") => data.weekly.percentage = 100.0,
-                _ => {}
-            }
+    if let Some(section) = match response.header("anthropic-ratelimit-unified-representative-claim") {
+        Some("five_hour") => Some(&mut data.session),
+        Some("seven_day") => Some(&mut data.weekly),
+        _ => None,
+    } {
+        if !section.percentage.is_finite() && response.header("anthropic-ratelimit-unified-status") == Some("rejected") {
+            section.percentage = 100.0;
         }
-
-        if data.session.resets_at.is_none() && overall_reset.is_some() {
-            data.session.resets_at = unix_to_system_time(overall_reset);
+        if section.resets_at.is_none() {
+            section.resets_at = unix_to_system_time(get_header_i64(response, "anthropic-ratelimit-unified-reset"));
         }
     }
 
@@ -1090,20 +1056,6 @@ fn codex_section_from_window(window: &CodexRateLimitWindow) -> UsageSection {
     }
 }
 
-fn antigravity_credential_watch_signature() -> String {
-    let Some(content) = read_windows_generic_credential(ANTIGRAVITY_CREDENTIAL_TARGET) else {
-        return format!("{ANTIGRAVITY_CREDENTIAL_TARGET}|missing");
-    };
-
-    let mut hasher = DefaultHasher::new();
-    content.hash(&mut hasher);
-    format!(
-        "{ANTIGRAVITY_CREDENTIAL_TARGET}|present|{}|{}",
-        content.len(),
-        hasher.finish()
-    )
-}
-
 fn antigravity_user_agent() -> &'static str {
     static USER_AGENT: OnceLock<String> = OnceLock::new();
     USER_AGENT.get_or_init(|| {
@@ -1180,45 +1132,42 @@ fn fetch_antigravity_usage_from_endpoint(
     token: &str,
 ) -> Result<UsageData, PollError> {
     let project = fetch_antigravity_project(base_url, token)?;
-    let summary = match fetch_antigravity_quota_summary(base_url, token, project.as_deref()) {
-        Ok(summary) => Some(summary),
-        Err(PollError::AuthRequired) => return Err(PollError::AuthRequired),
+    let project = project.as_deref();
+    resolve_antigravity_usage(
+        project,
+        fetch_antigravity_quota_summary(base_url, token, project),
+        || fetch_antigravity_model_quota(base_url, token, project),
+    )
+}
+
+fn resolve_antigravity_usage(
+    project: Option<&str>,
+    summary: Result<AntigravitySummaryUsage, PollError>,
+    fetch_model: impl FnOnce() -> Result<QuotaGroup, PollError>,
+) -> Result<UsageData, PollError> {
+    let mut data = match summary {
+        Ok(summary) if summary.has_gemini_session => return Ok(summary.data),
+        Ok(summary) => summary.data,
+        Err(PollError::AuthRequired) if project.is_some() => return Err(PollError::AuthRequired),
         Err(error) => {
             diagnose::log(format!(
                 "Antigravity retrieveUserQuotaSummary failed, falling back to model quota: {error:?}"
             ));
-            None
-        }
-    };
-
-    let mut data = match summary {
-        Some(summary)
-            if summary.has_gemini && !summary.data.session.percentage.is_nan() =>
-        {
-            return Ok(summary.data);
-        }
-        Some(summary) if summary.is_degenerate() => {
-            diagnose::log(
-                "Antigravity quota summary omitted Gemini and reported only full 3P buckets; ignoring it and falling back to model quota",
-            );
             UsageData {
+                groups: Vec::new(),
                 session: missing_antigravity_window(),
                 weekly: missing_antigravity_window(),
             }
         }
-        Some(summary) => summary.data,
-        None => UsageData {
-            session: missing_antigravity_window(),
-            weekly: missing_antigravity_window(),
-        },
     };
 
-    match fetch_antigravity_model_quota(base_url, token, project.as_deref()) {
-        Ok(session) => {
-            merge_antigravity_session(&mut data, session);
+    match fetch_model() {
+        Ok(model) => {
+            if merge_antigravity_session(&mut data, model.session.clone()) {
+                data.groups.push(model);
+            }
             Ok(data)
         }
-        Err(PollError::AuthRequired) => Err(PollError::AuthRequired),
         Err(error) if antigravity_usage_is_missing(&data) => Err(error),
         Err(error) => {
             diagnose::log(format!(
@@ -1229,9 +1178,12 @@ fn fetch_antigravity_usage_from_endpoint(
     }
 }
 
-fn merge_antigravity_session(data: &mut UsageData, session: UsageSection) {
+fn merge_antigravity_session(data: &mut UsageData, session: UsageSection) -> bool {
     if data.session.percentage.is_nan() || session.percentage > data.session.percentage {
         data.session = session;
+        true
+    } else {
+        false
     }
 }
 
@@ -1277,7 +1229,7 @@ fn fetch_antigravity_model_quota(
     base_url: &str,
     token: &str,
     project: Option<&str>,
-) -> Result<UsageSection, PollError> {
+) -> Result<QuotaGroup, PollError> {
     let agent = build_agent()?;
     let body = antigravity_project_body(project);
 
@@ -1310,7 +1262,7 @@ fn fetch_antigravity_model_quota(
     antigravity_model_section(response).ok_or(PollError::RequestFailed)
 }
 
-fn antigravity_model_section(response: AntigravityModelsResponse) -> Option<UsageSection> {
+fn antigravity_model_section(response: AntigravityModelsResponse) -> Option<QuotaGroup> {
     response
         .models
         .into_iter()
@@ -1319,15 +1271,20 @@ fn antigravity_model_section(response: AntigravityModelsResponse) -> Option<Usag
                 return None;
             }
             let section = antigravity_section_from_quota(info.quota_info?)?;
-            Some((model.starts_with("gemini"), section))
+            Some((model, section))
         })
-        .max_by(|(a_gemini, a), (b_gemini, b)| {
+        .max_by(|(a_model, a), (b_model, b)| {
             a.percentage
                 .total_cmp(&b.percentage)
-                .then_with(|| a_gemini.cmp(b_gemini))
+                .then_with(|| a_model.starts_with("gemini").cmp(&b_model.starts_with("gemini")))
                 .then_with(|| a.resets_at.cmp(&b.resets_at))
+                .then_with(|| b_model.cmp(a_model))
         })
-        .map(|(_, section)| section)
+        .map(|(model, session)| QuotaGroup {
+            name: model.chars().filter(|ch| !ch.is_control()).take(80).collect(),
+            session,
+            weekly: missing_antigravity_window(),
+        })
 }
 
 fn fetch_antigravity_quota_summary(
@@ -1394,13 +1351,13 @@ fn antigravity_usage_from_summary(
 ) -> Option<AntigravitySummaryUsage> {
     let mut session = None;
     let mut weekly = None;
-    let mut has_gemini = false;
+    let mut groups = Vec::new();
+    let mut has_gemini_session = false;
 
-    for group in response.groups.unwrap_or_default() {
-        if is_antigravity_gemini_summary_group(&group) {
-            has_gemini = true;
-        }
-
+    for (index, group) in response.groups.unwrap_or_default().into_iter().enumerate() {
+        let is_gemini = is_antigravity_gemini_summary_group(&group);
+        let mut group_session = None;
+        let mut group_weekly = None;
         for bucket in group.buckets.unwrap_or_default() {
             let Some(section) = antigravity_section_from_summary_bucket(&bucket) else {
                 continue;
@@ -1408,26 +1365,47 @@ fn antigravity_usage_from_summary(
 
             match bucket.window.as_deref() {
                 Some(window) if window.eq_ignore_ascii_case("5h") => {
-                    retain_worst_antigravity_section(&mut session, section);
+                    has_gemini_session |= is_gemini;
+                    retain_worst_antigravity_section(&mut group_session, section);
                 }
                 Some(window) if window.eq_ignore_ascii_case("weekly") => {
-                    retain_worst_antigravity_section(&mut weekly, section);
+                    retain_worst_antigravity_section(&mut group_weekly, section);
                 }
                 _ => {}
             }
         }
+        if group_session.is_none() && group_weekly.is_none() {
+            continue;
+        }
+        if let Some(section) = &group_session {
+            retain_worst_antigravity_section(&mut session, section.clone());
+        }
+        if let Some(section) = &group_weekly {
+            retain_worst_antigravity_section(&mut weekly, section.clone());
+        }
+        let mut name: String = group.display_name.as_deref().unwrap_or_default().trim()
+            .chars().filter(|ch| !ch.is_control()).take(80).collect();
+        if name.is_empty() {
+            name = if is_gemini { "Gemini".into() } else { format!("Group {}", index + 1) };
+        }
+        groups.push(QuotaGroup {
+            name,
+            session: group_session.unwrap_or_else(missing_antigravity_window),
+            weekly: group_weekly.unwrap_or_else(missing_antigravity_window),
+        });
     }
 
-    if session.is_none() && weekly.is_none() {
+    if groups.is_empty() {
         return None;
     }
 
     Some(AntigravitySummaryUsage {
         data: UsageData {
+            groups,
             session: session.unwrap_or_else(missing_antigravity_window),
             weekly: weekly.unwrap_or_else(missing_antigravity_window),
         },
-        has_gemini,
+        has_gemini_session,
     })
 }
 
@@ -1455,22 +1433,6 @@ fn retain_worst_antigravity_section(
     if replace {
         *current = Some(candidate);
     }
-}
-
-fn antigravity_usage_is_all_zero(data: &UsageData) -> bool {
-    let mut has_window = false;
-
-    for section in [&data.session, &data.weekly] {
-        if section.percentage.is_nan() {
-            continue;
-        }
-        has_window = true;
-        if section.percentage > 0.0 {
-            return false;
-        }
-    }
-
-    has_window
 }
 
 fn is_antigravity_gemini_summary_group(group: &AntigravityQuotaSummaryGroup) -> bool {
@@ -1520,6 +1482,7 @@ struct OpenCodeDashboardConfig {
     auth_cookie: String,
 }
 
+#[derive(Hash)]
 enum OpenCodeAuth {
     Cookie(String),
     Bearer(String),
@@ -1580,11 +1543,12 @@ struct OpenCodeDashboardUsage {
     monthly: Option<OpenCodeUsageWindow>,
 }
 
-fn poll_opencode() -> Result<UsageData, PollError> {
+fn poll_opencode(context: &mut PollContext) -> Result<UsageData, PollError> {
     let credentials = read_opencode_credentials().ok_or_else(|| {
         diagnose::log("OpenCode usage poll failed: no credentials found".to_string());
         PollError::NoCredentials
     })?;
+    context.credentials = vec![opencode_credential_fingerprint(&credentials)];
     let usage =
         fetch_opencode_status(&credentials, OPENCODE_GO_STATUS_URL).inspect_err(|error| {
             diagnose::log(format!(
@@ -1608,7 +1572,7 @@ fn poll_opencode() -> Result<UsageData, PollError> {
         .unwrap_or_default();
     let weekly = select_opencode_long_window(&usage);
 
-    Ok(UsageData { session, weekly })
+    Ok(UsageData { session, weekly, ..UsageData::default() })
 }
 
 fn select_opencode_long_window(usage: &OpenCodeDashboardUsage) -> UsageSection {
@@ -1932,7 +1896,7 @@ struct CursorPlanUsage {
     total_percent_used: Option<f64>,
 }
 
-fn poll_cursor() -> Result<UsageData, PollError> {
+fn poll_cursor(context: &mut PollContext) -> Result<UsageData, PollError> {
     let cookie = read_cursor_session_cookie().ok_or_else(|| {
         diagnose::log(
             "Cursor usage poll failed: no Cursor session found (sign in to Cursor or set CURSOR_SESSION_TOKEN)"
@@ -1940,6 +1904,7 @@ fn poll_cursor() -> Result<UsageData, PollError> {
         );
         PollError::NoCredentials
     })?;
+    context.credentials = vec![credential_fingerprint(&cookie)];
     fetch_cursor_usage(&cookie, CURSOR_USAGE_SUMMARY_URL)
 }
 
@@ -2207,6 +2172,7 @@ fn cursor_usage_from_summary(response: CursorUsageSummaryResponse) -> Option<Usa
             .unwrap_or_default()
     };
     Some(UsageData {
+        groups: Vec::new(),
         session: section(plan.auto_percent_used.or(plan.total_percent_used)),
         weekly: section(plan.api_percent_used),
     })
@@ -2216,7 +2182,8 @@ fn get_header_f64(response: &ureq::Response, name: &str) -> f64 {
     response
         .header(name)
         .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(f64::NAN)
 }
 
 fn get_header_i64(response: &ureq::Response, name: &str) -> Option<i64> {
@@ -2292,7 +2259,7 @@ struct GrokSession {
     can_refresh: bool,
 }
 
-fn poll_grok() -> Result<UsageData, PollError> {
+fn poll_grok(context: &mut PollContext) -> Result<UsageData, PollError> {
     let path = grok_auth_path().ok_or(PollError::NoCredentials)?;
     let session = match read_grok_session(&path) {
         Some(session) => session,
@@ -2304,6 +2271,7 @@ fn poll_grok() -> Result<UsageData, PollError> {
         }
     };
 
+    context.credentials = vec![grok_credential_fingerprint(&session)];
     match fetch_grok_usage(&session, GROK_BILLING_URL) {
         Err(PollError::AuthRequired) => {
             // The CLI owns this file and refreshes it silently whenever it
@@ -2316,9 +2284,11 @@ fn poll_grok() -> Result<UsageData, PollError> {
             }
             cli_refresh_grok_token();
             let refreshed = read_grok_session(&path).ok_or(PollError::TokenExpired)?;
-            if refreshed.access_token == session.access_token {
+            let fingerprint = grok_credential_fingerprint(&refreshed);
+            if fingerprint == context.credentials[0] {
                 return Err(PollError::TokenExpired);
             }
+            context.credentials[0] = fingerprint;
             fetch_grok_usage(&refreshed, GROK_BILLING_URL)
         }
         other => other,
@@ -2429,6 +2399,7 @@ fn grok_usage_from_billing(response: GrokBillingResponse) -> Option<UsageData> {
     // Grok spends one pool per billing period and has no five-hour window, so
     // the pool lands in `weekly`, which is what tray badges read.
     Some(UsageData {
+        groups: Vec::new(),
         session: UsageSection::default(),
         weekly: UsageSection {
             percentage: percentage.clamp(0.0, 100.0),
@@ -2630,16 +2601,12 @@ struct Credentials {
     source: CredentialSource,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 enum CredentialSource {
     Windows(PathBuf),
     Wsl {
         distro: String,
     },
-    /// Plain credential/config file watched for changes only. Unlike the
-    /// Claude-specific variants above, `File` sources never participate in
-    /// Claude credential parsing, rotation, or CLI refresh.
-    File(PathBuf),
 }
 
 fn read_first_credentials() -> Option<Credentials> {
@@ -2685,7 +2652,6 @@ fn read_credentials_from_source(source: &CredentialSource) -> Option<Credentials
             parse_credentials(&content, source.clone())
         }
         CredentialSource::Wsl { distro } => read_wsl_credentials(distro),
-        CredentialSource::File(_) => None,
     }
 }
 
@@ -2838,7 +2804,6 @@ fn read_next_credentials_after(source: &CredentialSource) -> Option<Credentials>
                 }
             }
         }
-        CredentialSource::File(_) => {}
     }
 
     None
@@ -3194,7 +3159,7 @@ struct CopilotStoredCredential {
     last_written: u64,
 }
 
-fn poll_copilot() -> Result<UsageData, PollError> {
+fn poll_copilot(context: &mut PollContext) -> Result<UsageData, PollError> {
     let candidates = copilot_token_candidates();
     if candidates.is_empty() {
         diagnose::log(
@@ -3203,6 +3168,7 @@ fn poll_copilot() -> Result<UsageData, PollError> {
         return Err(PollError::NoCredentials);
     }
 
+    context.credentials = candidates.iter().map(|c| credential_fingerprint(&c.token)).collect();
     let mut last_error = PollError::AuthRequired;
     for candidate in &candidates {
         match fetch_copilot_usage(&candidate.token, COPILOT_USER_URL) {
@@ -3397,6 +3363,7 @@ fn copilot_usage_from_user(response: CopilotUserResponse) -> Option<UsageData> {
     // Copilot spends one pool per calendar month and has no short window, so
     // the pool lands in `weekly`, which is what tray badges read.
     Some(UsageData {
+        groups: Vec::new(),
         session: UsageSection::default(),
         weekly: UsageSection {
             percentage: pool,
@@ -4670,24 +4637,9 @@ mod tests {
     }
 
     #[test]
-    fn credential_signature_detects_same_length_rewrites_within_one_second() {
-        let path = std::env::temp_dir().join(format!(
-            "quota-credential-signature-{}.json",
-            std::process::id()
-        ));
-        let mut file = std::fs::File::create(&path).unwrap();
-        use std::io::Write;
-        file.write_all(b"fixture").unwrap();
-        let time = UNIX_EPOCH + Duration::from_secs(1700000000);
-        file.set_modified(time + Duration::from_millis(100))
-            .unwrap();
-        let before = windows_credential_watch_signature(&path);
-        file.set_modified(time + Duration::from_millis(200))
-            .unwrap();
-        let after = windows_credential_watch_signature(&path);
-        assert_ne!(before, after);
-        drop(file);
-        std::fs::remove_file(path).unwrap();
+    fn credential_snapshot_changes_for_same_length_replacement() {
+        assert_ne!(credential_fingerprint("fixture-a"), credential_fingerprint("fixture-b"));
+        assert_eq!(credential_fingerprint("fixture-a"), credential_fingerprint("fixture-a"));
     }
 
     #[test]
@@ -4816,6 +4768,63 @@ mod tests {
     }
 
     #[test]
+    fn claude_429_preserves_quota_and_retry_after_without_inventing_a_window() {
+        let response: ureq::Response = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nanthropic-ratelimit-unified-5h-utilization: 1.0\r\nanthropic-ratelimit-unified-5h-reset: 1800000000\r\n\r\n".parse().unwrap();
+        let mut context = PollContext::default();
+        let data = claude_header_usage(&response, &mut context, UNIX_EPOCH)
+            .unwrap().unwrap();
+        assert_eq!(context.retry_after_ms, Some(120_000));
+        assert_eq!(data.session.percentage, 100.0);
+        assert_eq!(data.session.resets_at, Some(UNIX_EPOCH + Duration::from_secs(1_800_000_000)));
+        assert!(data.weekly.percentage.is_nan());
+    }
+
+    #[test]
+    fn claude_429_supplement_fills_missing_reset_without_replacing_primary_quota() {
+        let response: ureq::Response = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nanthropic-ratelimit-unified-5h-utilization: 1.0\r\nanthropic-ratelimit-unified-5h-reset: 1800000000\r\n\r\n".parse().unwrap();
+        let mut context = PollContext::default();
+        let mut primary = UsageData::default();
+        primary.session.percentage = 80.0;
+        primary.weekly.percentage = 25.0;
+        let data = resolve_claude_usage(Some(primary), &mut context, |context| {
+            claude_header_usage(&response, context, UNIX_EPOCH).unwrap()
+        }).unwrap();
+        assert_eq!(context.retry_after_ms, Some(120_000));
+        assert_eq!(data.session.percentage, 80.0);
+        assert_eq!(data.weekly.percentage, 25.0);
+        assert_eq!(data.session.resets_at, Some(UNIX_EPOCH + Duration::from_secs(1_800_000_000)));
+    }
+
+    #[test]
+    fn claude_auth_failure_is_not_hidden_when_primary_has_no_quota() {
+        let primary = UsageData {
+            session: missing_antigravity_window(),
+            weekly: missing_antigravity_window(),
+            ..UsageData::default()
+        };
+        let mut context = PollContext::default();
+        let result = resolve_claude_usage(Some(primary), &mut context, |_| Err(PollError::AuthRequired));
+        assert_eq!(result.err(), Some(PollError::AuthRequired));
+    }
+
+    #[test]
+    fn grok_credential_fingerprint_tracks_the_request_user_id() {
+        let mut session = test_grok_session();
+        let before = grok_credential_fingerprint(&session);
+        session.user_id = "fixture-other".into();
+        assert_ne!(before, grok_credential_fingerprint(&session));
+    }
+
+    #[test]
+    fn claude_429_without_valid_quota_still_reports_rate_limit() {
+        let response: ureq::Response = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nanthropic-ratelimit-unified-5h-utilization: invalid\r\n\r\n".parse().unwrap();
+        let mut context = PollContext::default();
+        let result = claude_header_usage(&response, &mut context, UNIX_EPOCH).unwrap();
+        assert_eq!(result.err(), Some(PollError::RateLimited(Some(60_000))));
+        assert_eq!(context.retry_after_ms, Some(60_000));
+    }
+
+    #[test]
     fn classifies_http_failures_for_user_visible_recovery() {
         assert_eq!(classify_http_status(401), PollError::AuthRequired);
         assert_eq!(classify_http_status(403), PollError::AuthRequired);
@@ -4870,8 +4879,9 @@ mod tests {
             "claude": {"quotaInfo": {"remainingFraction": 0.0}}
         }})).unwrap();
         let result = antigravity_model_section(response).unwrap();
-        assert_eq!(result.percentage, 100.0);
-        assert!(result.resets_at.is_none());
+        assert_eq!(result.name, "claude");
+        assert_eq!(result.session.percentage, 100.0);
+        assert!(result.session.resets_at.is_none());
     }
 
     #[test]
@@ -4881,9 +4891,10 @@ mod tests {
             "claude": {"quotaInfo": {"remainingFraction": 0.5, "resetTime": "2026-12-06T12:00:00Z"}}
         }})).unwrap();
         let result = antigravity_model_section(response).unwrap();
-        assert_eq!(result.percentage, 50.0);
+        assert_eq!(result.name, "gemini-pro");
+        assert_eq!(result.session.percentage, 50.0);
         assert_eq!(
-            result.resets_at,
+            result.session.resets_at,
             parse_iso8601(Some("2026-12-05T12:00:00Z"))
         );
     }
@@ -4897,7 +4908,7 @@ mod tests {
         }}))
         .unwrap();
         assert_eq!(
-            antigravity_model_section(response).unwrap().percentage,
+            antigravity_model_section(response).unwrap().session.percentage,
             50.0
         );
     }
@@ -4963,7 +4974,7 @@ mod tests {
         let usage =
             antigravity_usage_from_summary(response).expect("Gemini quota should be selected");
 
-        assert!(usage.has_gemini);
+        assert!(usage.has_gemini_session);
         assert!((usage.data.weekly.percentage - 0.695705).abs() < 0.000001);
         assert!((usage.data.session.percentage - 4.17425).abs() < 0.000001);
         assert!(usage.data.weekly.resets_at.is_some());
@@ -4995,9 +5006,15 @@ mod tests {
         .unwrap();
 
         let usage = antigravity_usage_from_summary(response).unwrap();
-        assert!(usage.has_gemini);
+        assert!(usage.has_gemini_session);
         assert!((usage.data.weekly.percentage - 50.0).abs() < 0.000001);
         assert!((usage.data.session.percentage - 20.0).abs() < 0.000001);
+        let [gemini, third_party] = usage.data.groups.as_slice() else { panic!("expected both groups") };
+        assert_eq!(gemini.name, "Gemini Models");
+        assert!((gemini.weekly.percentage - 10.0).abs() < 0.000001);
+        assert_eq!(third_party.name, "Claude and GPT models");
+        assert_eq!(third_party.session.percentage, 0.0);
+        assert_eq!(third_party.weekly.percentage, 50.0);
     }
 
     #[test]
@@ -5029,7 +5046,7 @@ mod tests {
         .unwrap();
 
         let usage = antigravity_usage_from_summary(response).unwrap();
-        assert!(usage.has_gemini);
+        assert!(usage.has_gemini_session);
         assert!((usage.data.weekly.percentage - 60.0).abs() < 0.000001);
         assert_eq!(
             usage.data.weekly.resets_at,
@@ -5039,7 +5056,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_summary_without_gemini_and_full_3p_is_marked_degenerate() {
+    fn antigravity_summary_parses_full_quota_without_reset_timestamps() {
         let response: AntigravityQuotaSummaryResponse = serde_json::from_str(
             r#"{
                 "groups": [
@@ -5056,15 +5073,15 @@ mod tests {
         .unwrap();
 
         let usage = antigravity_usage_from_summary(response).expect("summary has valid buckets");
-        assert!(!usage.has_gemini);
+        assert!(!usage.has_gemini_session);
         assert_eq!(usage.data.session.percentage, 0.0);
         assert_eq!(usage.data.weekly.percentage, 0.0);
-        assert!(usage.is_degenerate());
-        assert!(usage.all_used_zero());
+        assert!(usage.data.session.resets_at.is_none());
+        assert!(usage.data.weekly.resets_at.is_none());
     }
 
     #[test]
-    fn antigravity_summary_without_gemini_and_real_usage_is_not_degenerate() {
+    fn antigravity_summary_parses_usage_without_gemini() {
         let response: AntigravityQuotaSummaryResponse = serde_json::from_str(
             r#"{
                 "groups": [
@@ -5081,8 +5098,7 @@ mod tests {
         .unwrap();
 
         let usage = antigravity_usage_from_summary(response).unwrap();
-        assert!(!usage.has_gemini);
-        assert!(!usage.is_degenerate());
+        assert!(!usage.has_gemini_session);
         assert!((usage.data.weekly.percentage - 50.0).abs() < 0.000001);
         assert!((usage.data.session.percentage - 25.0).abs() < 0.000001);
     }
@@ -5116,9 +5132,110 @@ mod tests {
         );
     }
 
+    fn test_antigravity_model_quota(percentage: f64) -> QuotaGroup {
+        QuotaGroup {
+            name: "gemini-fixture".into(),
+            session: UsageSection { percentage, resets_at: None },
+            weekly: missing_antigravity_window(),
+        }
+    }
+
+    #[test]
+    fn antigravity_weekly_only_gemini_still_checks_model_session_quota() {
+        let response = serde_json::from_value(serde_json::json!({"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"window": "weekly", "remainingFraction": 0.5},
+                {"window": "5h"}
+            ]},
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"window": "5h", "remainingFraction": 0.75}
+            ]}
+        ]})).unwrap();
+        let summary = antigravity_usage_from_summary(response).unwrap();
+        let usage = resolve_antigravity_usage(Some("project"), Ok(summary), || {
+            Ok(test_antigravity_model_quota(60.0))
+        })
+        .unwrap();
+        assert_eq!(usage.session.percentage, 60.0);
+        assert_eq!(usage.weekly.percentage, 50.0);
+        assert_eq!(usage.groups.last().unwrap().name, "gemini-fixture");
+        assert_eq!(usage.groups.last().unwrap().session.percentage, 60.0);
+        assert!(usage.groups.last().unwrap().weekly.percentage.is_nan());
+    }
+
+    #[test]
+    fn antigravity_model_failure_preserves_an_available_weekly_quota() {
+        let reset = parse_iso8601(Some("2026-12-13T08:41:15Z"));
+        for error in [PollError::AuthRequired, PollError::NetworkUnavailable] {
+            let summary = AntigravitySummaryUsage {
+                data: UsageData {
+                    groups: Vec::new(),
+                    session: missing_antigravity_window(),
+                    weekly: UsageSection {
+                        percentage: 40.0,
+                        resets_at: reset,
+                    },
+                },
+                has_gemini_session: false,
+            };
+            let mut requested_model_quota = false;
+            let usage = resolve_antigravity_usage(Some("project"), Ok(summary), || {
+                requested_model_quota = true;
+                Err(error)
+            })
+            .expect("already fetched weekly quota must remain available");
+            assert!(requested_model_quota);
+            assert!(usage.session.percentage.is_nan());
+            assert_eq!(usage.weekly.percentage, 40.0);
+            assert_eq!(usage.weekly.resets_at, reset);
+        }
+    }
+
+    #[test]
+    fn antigravity_summary_auth_without_project_falls_back_to_model_quota() {
+        let usage = resolve_antigravity_usage(None, Err(PollError::AuthRequired), || {
+            Ok(test_antigravity_model_quota(25.0))
+        })
+        .expect("model quota can succeed without a project");
+        assert_eq!(usage.session.percentage, 25.0);
+        assert!(usage.weekly.percentage.is_nan());
+    }
+
+    #[test]
+    fn antigravity_summary_auth_with_project_is_reported() {
+        let result = resolve_antigravity_usage(Some("project"), Err(PollError::AuthRequired), || {
+            panic!("project-scoped auth failure should take precedence");
+        });
+        assert_eq!(result.err(), Some(PollError::AuthRequired));
+    }
+
+    #[test]
+    fn antigravity_zero_usage_without_gemini_remains_available() {
+        for model_quota in [
+            Ok(test_antigravity_model_quota(30.0)),
+            Err(PollError::NetworkUnavailable),
+        ] {
+            let response = serde_json::from_value(serde_json::json!({"groups": [{
+                "displayName": "Claude and GPT models",
+                "buckets": [
+                    {"window": "5h", "remainingFraction": 1.0},
+                    {"window": "weekly", "remainingFraction": 1.0, "resetTime": "2026-12-13T08:41:15Z"}
+                ]
+            }]})).unwrap();
+            let summary = antigravity_usage_from_summary(response).unwrap();
+            let expected_session = if model_quota.is_ok() { 30.0 } else { 0.0 };
+            let usage = resolve_antigravity_usage(Some("project"), Ok(summary), || model_quota)
+                .expect("valid zero-use quota must remain available");
+            assert_eq!(usage.weekly.percentage, 0.0);
+            assert_eq!(usage.weekly.resets_at, parse_iso8601(Some("2026-12-13T08:41:15Z")));
+            assert_eq!(usage.session.percentage, expected_session);
+        }
+    }
+
     #[test]
     fn antigravity_model_session_only_replaces_a_lower_summary_value() {
         let mut data = UsageData {
+            groups: Vec::new(),
             session: UsageSection {
                 percentage: 10.0,
                 resets_at: None,
@@ -5158,8 +5275,8 @@ mod tests {
     #[test]
     fn antigravity_user_agent_is_versioned_and_falls_back_safely() {
         assert_eq!(
-            antigravity_user_agent_from_version(Some("1.5.20")),
-            "antigravity/cli/1.5.20 (aidev_client)"
+            antigravity_user_agent_from_version(Some("1.5.26")),
+            "antigravity/cli/1.5.26 (aidev_client)"
         );
         assert_eq!(
             antigravity_user_agent_from_version(None),

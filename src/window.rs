@@ -245,6 +245,9 @@ const WM_APP_TASKBAR_CREATED: u32 = WM_APP + 4;
 const WATCHDOG_TASKBAR_REFRESH_WPARAM: usize = 1;
 const WM_APP_MONITOR_REFRESH: u32 = WM_APP + 5;
 const WM_APP_CREDENTIAL_PROBE_COMPLETE: u32 = WM_APP + 7;
+const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 8;
+const CONTROLLER_CLASS: PCWSTR = windows::core::w!("QuotaUsageController");
+const CONTROLLER_TITLE: PCWSTR = windows::core::w!("Quota Usage taskbar monitor");
 const TIMER_CREDENTIAL_PROBE: usize = 9;
 const CREDENTIAL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
@@ -1069,6 +1072,7 @@ fn startup_provider_selection(
 }
 
 fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
+    settings.show_tray_icon |= !settings.widget_visible;
     settings.widget_collapsed &= settings.collapsible;
     // Preserve the pre-existing widget-icon preference on legacy settings.
     if !settings.show_provider_icons {
@@ -1543,6 +1547,9 @@ fn toggle_widget_visibility(hwnd: HWND) {
     let new_visible = {
         let mut state = lock_state();
         if let Some(s) = state.as_mut() {
+            if s.widget_visible && !s.show_tray_icon {
+                return;
+            }
             s.widget_visible = !s.widget_visible;
             s.widget_visible
         } else {
@@ -3339,6 +3346,23 @@ fn copilot_accent_color() -> Color {
     Color::from_hex("#A371F7")
 }
 
+fn wake_existing_settings() {
+    for _ in 0..20 {
+        unsafe {
+            if let Ok(controller) = FindWindowW(CONTROLLER_CLASS, PCWSTR::null()) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(controller, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                let _ = PostMessageW(controller, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub fn run() {
     // Enable Per-Monitor DPI Awareness V2 for crisp rendering at any scale factor
     unsafe {
@@ -3347,7 +3371,7 @@ pub fn run() {
     }
     diagnose::log("window::run started");
 
-    // Single-instance guard: silently exit if another instance is running.
+    // Single-instance guard: activate Settings if another instance is running.
     // Exception: when relaunched after an explorer restart (ENV_RELAUNCH set),
     // wait for the previous instance to release the mutex, then take over.
     let is_relaunch = std::env::var(ENV_RELAUNCH).is_ok()
@@ -3375,9 +3399,7 @@ pub fn run() {
                             return;
                         }
                     } else {
-                        diagnose::log(format!(
-                            "startup aborted: another instance owns {name}"
-                        ));
+                        wake_existing_settings();
                         return;
                     }
                 }
@@ -3418,6 +3440,12 @@ pub fn run() {
         let atom = RegisterClassExW(&wc);
         if atom == 0 {
             diagnose::log("RegisterClassExW returned 0");
+        }
+
+        let controller_class = WNDCLASSEXW { lpszClassName: CONTROLLER_CLASS, ..wc };
+        if RegisterClassExW(&controller_class) == 0 {
+            diagnose::log("unable to register the Settings activation window class");
+            return;
         }
 
         let mut settings = load_settings();
@@ -3468,11 +3496,10 @@ pub fn run() {
 
         // This hidden top-level window owns all application services and survives
         // destruction of Explorer's taskbar children.
-        let broadcast_title = native_interop::wide_str("Quota Usage taskbar monitor");
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            PCWSTR::from_raw(class_name.as_ptr()),
-            PCWSTR::from_raw(broadcast_title.as_ptr()),
+            CONTROLLER_CLASS,
+            CONTROLLER_TITLE,
             WS_POPUP, 0, 0, 1, 1,
             HWND::default(), HMENU::default(), hinstance, None,
         ).expect("failed to create the application controller window");
@@ -3761,11 +3788,19 @@ fn update_quota_tooltips() {
                 if !visible {
                     continue;
                 }
+                let group_details = if provider_id == ProviderId::Antigravity {
+                    s.monitor.services[id].data.as_ref()
+                        .map(|usage| quota_tooltip::antigravity_details(&usage.groups, chinese))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 if s.widget_collapsed {
                     let short = quota_text::parts(session).0;
                     let long = quota_text::parts(weekly).0;
                     button_tip.push_str(&format!("
 {name}: 5h {short} | 7d {long}"));
+                    button_tip.push_str(&group_details);
                     continue;
                 }
                 // Match the compact provider columns used by paint_content,
@@ -3804,6 +3839,7 @@ fn update_quota_tooltips() {
                         }
                     }
                 }
+                text.push_str(&group_details);
                 regions.push((
                     RECT {
                         left,
@@ -4716,7 +4752,7 @@ fn do_poll(send_hwnd: SendHwnd) {
         |job| {
             provider_poll::execute(
                 job,
-                || poller::poll_provider(job.id),
+                |context| poller::poll_provider(job.id, context),
                 poller::credential_watch_snapshot,
             )
         },
@@ -5110,7 +5146,7 @@ fn position_at_taskbar_with_save(save_offset: bool) {
     let (tray_offset, anchor_left) = collapse_placement(collapsed, tray_offset, anchor_left);
     let widget_width = total_widget_width();
     let widget_height = sc(WIDGET_HEIGHT);
-    let (parent, position, clamped_offset) = if embedded {
+    let (parent, position, clamped_offset, placed_device) = if embedded {
         let Some(taskbar_hwnd) = taskbar_hwnd else {
             diagnose::log("embedded widget has no taskbar handle");
             return;
@@ -5134,7 +5170,7 @@ fn position_at_taskbar_with_save(save_offset: bool) {
             diagnose::log("position_at_taskbar skipped: taskbar client coordinates unavailable");
             return;
         };
-        (Some(taskbar_hwnd), position, offset)
+        (Some(taskbar_hwnd), position, offset, monitor_device)
     } else {
         let monitors = native_interop::find_monitors();
         let taskbars = native_interop::find_taskbars();
@@ -5164,15 +5200,25 @@ fn position_at_taskbar_with_save(save_offset: bool) {
             .saturating_sub(target.monitor.rect.left)
             .saturating_sub(widget_width.max(1))
             .max(0);
-        (None, position, tray_offset.clamp(0, max_offset))
+        (
+            None,
+            position,
+            tray_offset.clamp(0, max_offset),
+            Some(target.monitor.device),
+        )
     };
 
-    let offset_changed = if collapsed || anchor_left {
-        false
-    } else {
+    let offset_changed = {
         let mut state = lock_state();
         state.as_mut().is_some_and(|s| {
-            if s.tray_offset != clamped_offset {
+            if s.tray_offset != clamped_offset
+                && should_record_tray_offset(
+                    collapsed,
+                    anchor_left,
+                    s.monitor_device.as_deref(),
+                    placed_device.as_deref(),
+                )
+            {
                 s.tray_offset = clamped_offset;
                 true
             } else {
@@ -5214,6 +5260,15 @@ fn position_at_taskbar_with_save(save_offset: bool) {
         // placement. Recompute once using the new scale and clamp again.
         position_at_taskbar_without_save();
     }
+}
+
+fn should_record_tray_offset(
+    collapsed: bool,
+    anchor_left: bool,
+    requested_device: Option<&str>,
+    placed_device: Option<&str>,
+) -> bool {
+    !collapsed && !anchor_left && requested_device.is_none_or(|device| placed_device == Some(device))
 }
 
 fn compute_anchor_x(
@@ -5916,6 +5971,11 @@ unsafe extern "system" fn wnd_proc(
             show_context_menu(controller);
             LRESULT(0)
         }
+        WM_APP_OPEN_SETTINGS => {
+            sync_tray_icons(hwnd);
+            open_settings(hwnd, Page::General);
+            LRESULT(0)
+        }
         settings_ui::WM_SETTINGS => {
             handle_settings_requests(hwnd);
             LRESULT(0)
@@ -6090,10 +6150,10 @@ fn show_settings_menu(hwnd: HWND) {
     let Some(_opening_guard) = MenuOpeningGuard::acquire() else {
         return;
     };
-    let (strings, visible, chinese, collapsible, collapsed) = {
+    let (strings, visible, tray_visible, chinese, collapsible, collapsed) = {
         let state = lock_state();
         let Some(s) = state.as_ref() else { return };
-        (s.language.strings(), s.widget_visible, s.language == LanguageId::SimplifiedChinese, s.collapsible, s.widget_collapsed)
+        (s.language.strings(), s.widget_visible, s.show_tray_icon, s.language == LanguageId::SimplifiedChinese, s.collapsible, s.widget_collapsed)
     };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -6110,12 +6170,12 @@ fn show_settings_menu(hwnd: HWND) {
             (IDM_RESTORE_WIDGET_DISPLAY, "Restore widget display"),
         ] {
             let text = native_interop::wide_str(label);
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                usize::from(id),
-                PCWSTR::from_raw(text.as_ptr()),
-            );
+            let flags = if id == tray_icon::IDM_TOGGLE_WIDGET && visible && !tray_visible {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, flags, usize::from(id), PCWSTR::from_raw(text.as_ptr()));
         }
         let label = native_interop::wide_str(if chinese { "允许点击收缩" } else { "Collapsible" });
         let flags = if collapsible { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -7644,6 +7704,9 @@ fn validate_settings_changes_with_availability(
         }
     }
 
+    if !candidate.widget_visible && !candidate.show_tray_icon {
+        return Err(invalid_setting("Keep the widget or tray icon visible to open Settings."));
+    }
     if !candidate.appearance.show_percentage
         && !candidate.appearance.show_bar
         && !candidate.appearance.show_reset_time
@@ -7652,36 +7715,7 @@ fn validate_settings_changes_with_availability(
             "At least one usage element must remain visible.",
         ));
     }
-    if !candidate.show_claude_code
-        && !candidate.show_codex
-        && !candidate.show_antigravity
-        && !candidate.show_opencode
-        && !candidate.show_cursor
-        && !candidate.show_grok
-        && !candidate.show_copilot
-    {
-        return Err(invalid_setting(
-            "At least one provider must remain enabled.",
-        ));
-    }
-    let enabled_providers = candidate.show_claude_code as u8
-        + candidate.show_codex as u8
-        + candidate.show_antigravity as u8
-        + candidate.show_opencode as u8
-        + candidate.show_cursor as u8
-        + candidate.show_grok as u8
-        + candidate.show_copilot as u8;
-    if enabled_providers > 3 && !candidate.allow_unlimited_providers {
-        return Err(invalid_setting(
-            "At most 3 providers can stay enabled at once. Enable more on the Experimental page.",
-        ));
-    }
-    if !candidate.show_session_window && !candidate.show_weekly_window {
-        return Err(invalid_setting(
-            "At least one usage window must remain enabled.",
-        ));
-    }
-    for (provider, was_enabled, is_enabled, available) in [
+    let providers = [
         (
             "Claude Code",
             current.show_claude_code,
@@ -7724,7 +7758,24 @@ fn validate_settings_changes_with_availability(
             candidate.show_copilot,
             availability.copilot_available,
         ),
-    ] {
+    ];
+    let enabled_providers = providers.iter().filter(|entry| entry.2).count();
+    if enabled_providers == 0 && providers.iter().any(|entry| entry.1) {
+        return Err(invalid_setting(
+            "At least one provider must remain enabled.",
+        ));
+    }
+    if enabled_providers > 3 && !candidate.allow_unlimited_providers {
+        return Err(invalid_setting(
+            "At most 3 providers can stay enabled at once. Enable more on the Experimental page.",
+        ));
+    }
+    if !candidate.show_session_window && !candidate.show_weekly_window {
+        return Err(invalid_setting(
+            "At least one usage window must remain enabled.",
+        ));
+    }
+    for (provider, was_enabled, is_enabled, available) in providers {
         if is_enabled && !was_enabled && !available {
             let message = if provider == "Claude Code" {
                 "Sign in to the Claude CLI before enabling Claude Code monitoring.".to_string()
@@ -9689,6 +9740,17 @@ mod tests {
     }
 
     #[test]
+    fn temporary_monitor_placement_does_not_overwrite_the_saved_tray_offset() {
+        let preferred = Some(r"\\.\DISPLAY2");
+        let fallback = Some(r"\\.\DISPLAY1");
+        assert!(!should_record_tray_offset(false, false, preferred, fallback));
+        assert!(should_record_tray_offset(false, false, preferred, preferred));
+        assert!(should_record_tray_offset(false, false, None, fallback));
+        assert!(!should_record_tray_offset(true, false, preferred, preferred));
+        assert!(!should_record_tray_offset(false, true, preferred, preferred));
+    }
+
+    #[test]
     fn drag_end_persists_same_monitor_and_floating_offsets_and_rolls_back_failed_migration() {
         assert_eq!(
             drag_offset_to_persist(37, DragMonitorTransition::None),
@@ -9975,6 +10037,61 @@ mod tests {
             assert!(!candidate.show_session_window);
             assert!(candidate.show_weekly_window);
         }
+    }
+
+    #[test]
+    fn settings_cannot_hide_both_entry_points() {
+        let current = SettingsCandidate::from_settings(&SettingsFile::default(), false);
+        let hide_widget = settings_ui::Change { key: Key::WidgetVisible, value: false.into() };
+        let hide_tray = settings_ui::Change { key: Key::ShowTrayIcon, value: false.into() };
+        assert!(validate_settings_changes(&current, std::slice::from_ref(&hide_widget), true, &[]).is_ok());
+        assert!(validate_settings_changes(&current, std::slice::from_ref(&hide_tray), true, &[]).is_ok());
+        assert!(validate_settings_changes(&current, &[hide_widget, hide_tray], true, &[]).is_err());
+    }
+
+    #[test]
+    fn settings_restore_a_tray_entry_for_legacy_hidden_configuration() {
+        let settings = normalize_settings(SettingsFile {
+            widget_visible: false,
+            show_tray_icon: false,
+            ..SettingsFile::default()
+        });
+        assert!(!settings.widget_visible);
+        assert!(settings.show_tray_icon);
+    }
+
+    #[test]
+    fn settings_save_without_credentials_does_not_require_a_provider() {
+        let current = SettingsCandidate::from_settings(
+            &SettingsFile {
+                show_codex: false,
+                ..SettingsFile::default()
+            },
+            false,
+        );
+        let changes = [settings_ui::Change {
+            key: Key::Startup,
+            value: serde_json::json!(true),
+        }];
+        let candidate = validate_settings_changes_with_availability(
+            &current,
+            &changes,
+            poller::ProviderAvailability::default(),
+            &[],
+        )
+        .unwrap();
+        assert!(candidate.startup);
+        assert!(!candidate.show_codex);
+    }
+
+    #[test]
+    fn settings_still_reject_disabling_the_last_enabled_provider() {
+        let current = SettingsCandidate::from_settings(&SettingsFile::default(), false);
+        let changes = [settings_ui::Change {
+            key: Key::ShowCodex,
+            value: serde_json::json!(false),
+        }];
+        assert!(validate_settings_changes(&current, &changes, true, &[]).is_err());
     }
 
     #[test]
@@ -10305,7 +10422,6 @@ mod tests {
         assert!(SettingsFile::default().show_provider_icons);
     }
 
-    #[test]
     #[test]
     fn chosen_monitor_device_survives_settings_round_trip() {
         let settings = SettingsFile {

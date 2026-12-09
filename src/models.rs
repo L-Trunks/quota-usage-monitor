@@ -6,10 +6,18 @@ pub struct UsageSection {
     pub resets_at: Option<SystemTime>,
 }
 
+#[derive(Clone, Debug)]
+pub struct QuotaGroup {
+    pub name: String,
+    pub session: UsageSection,
+    pub weekly: UsageSection,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct UsageData {
     pub session: UsageSection,
     pub weekly: UsageSection,
+    pub groups: Vec<QuotaGroup>,
 }
 
 #[derive(Clone, Debug, Default)]

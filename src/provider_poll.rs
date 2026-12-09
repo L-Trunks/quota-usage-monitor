@@ -1,6 +1,6 @@
 //! Per-provider freshness, retry deadlines and selection-safe request completion.
 use crate::models::{AppUsageData, UsageData};
-use crate::poller::{CredentialWatchMode, CredentialWatchSnapshot, PollError};
+use crate::poller::{CredentialWatchSnapshot, PollContext, PollError};
 use crate::quota_refresh::{self, History, ResetRefresh};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -18,7 +18,7 @@ pub struct Service {
     retries: u32,
     due: Instant,
     retry_not_before: Option<Instant>,
-    auth: Option<(CredentialWatchMode, CredentialWatchSnapshot)>,
+    auth: Option<CredentialWatchSnapshot>,
     reset: ResetRefresh,
 }
 #[derive(Clone)]
@@ -27,11 +27,15 @@ pub struct Job {
     generation: u64,
     ticket: u64,
     forced: bool,
-    auth: Option<(CredentialWatchMode, CredentialWatchSnapshot)>,
+    auth: Option<CredentialWatchSnapshot>,
 }
+#[derive(Default)]
 pub struct Attempt {
     result: Option<Result<UsageData, PollError>>,
-    auth: Option<(CredentialWatchMode, CredentialWatchSnapshot)>,
+    auth: Option<CredentialWatchSnapshot>,
+    credentials_changed: bool,
+    retry_after_ms: Option<u32>,
+    rate_limited: bool,
 }
 pub struct Completion {
     pub accepted: bool,
@@ -48,19 +52,6 @@ fn is_auth(error: PollError) -> bool {
         PollError::AuthRequired | PollError::TokenExpired | PollError::NoCredentials
     )
 }
-fn watch_mode(id: usize, error: PollError) -> CredentialWatchMode {
-    if id == 1 {
-        return CredentialWatchMode::Codex;
-    }
-    if id == 2 {
-        CredentialWatchMode::Antigravity
-    } else if error == PollError::NoCredentials {
-        CredentialWatchMode::AllSources
-    } else {
-        CredentialWatchMode::ActiveSource
-    }
-}
-
 fn next_reset_ms(data: &UsageData, wall: SystemTime) -> Option<u32> {
     [data.session.resets_at, data.weekly.resets_at]
         .into_iter()
@@ -75,33 +66,27 @@ fn next_reset_ms(data: &UsageData, wall: SystemTime) -> Option<u32> {
 /// after a credential change or an explicit manual refresh.
 pub fn execute(
     job: &Job,
-    poll: impl FnOnce() -> Result<UsageData, PollError>,
-    credentials: impl Fn(CredentialWatchMode) -> CredentialWatchSnapshot,
+    poll: impl FnOnce(&mut PollContext) -> Result<UsageData, PollError>,
+    credentials: impl Fn(usize) -> CredentialWatchSnapshot,
 ) -> Attempt {
-    if !job.forced {
-        if let Some((mode, old)) = &job.auth {
-            let current = credentials(*mode);
-            if current == *old {
-                return Attempt {
-                    result: None,
-                    auth: Some((*mode, current)),
-                };
-            }
-        }
+    if !job.forced && job.auth.as_ref().is_some_and(|old| credentials(job.id) == *old) {
+        return Attempt::default();
     }
-    let result = poll();
-    let auth = result
-        .as_ref()
-        .err()
-        .copied()
-        .filter(|e| is_auth(*e))
-        .map(|error| {
-            let mode = watch_mode(job.id, error);
-            (mode, credentials(mode))
-        });
+    let mut context = PollContext::default();
+    let result = poll(&mut context);
+    let auth = matches!(&result, Err(error) if is_auth(*error));
+    if auth && credentials(job.id) != context.credentials {
+        return Attempt {
+            credentials_changed: true,
+            ..Attempt::default()
+        };
+    }
     Attempt {
         result: Some(result),
-        auth,
+        auth: auth.then_some(context.credentials),
+        retry_after_ms: context.retry_after_ms,
+        rate_limited: context.rate_limited,
+        ..Attempt::default()
     }
 }
 
@@ -129,7 +114,7 @@ pub fn launch(
                 &job,
                 Attempt {
                     result: Some(Err(PollError::RequestFailed)),
-                    auth: None,
+                    ..Attempt::default()
                 },
             );
         }
@@ -208,12 +193,16 @@ impl Monitor {
         adaptive: bool,
     ) -> Completion {
         let s = &mut self.services[job.id];
+        let retry_after_ms = attempt.retry_after_ms.or(match attempt.result {
+            Some(Err(PollError::RateLimited(ms))) => ms,
+            _ => None,
+        }).or(attempt.rate_limited.then_some(base));
+        let retry_deadline = retry_after_ms.map(|ms| now + Duration::from_millis(ms as u64));
         let owns_request = s.in_flight == Some(job.ticket);
         if owns_request {
             s.in_flight = None;
             // A hidden/obsolete response still carries a server wait deadline.
-            if let Some(Err(PollError::RateLimited(Some(ms)))) = attempt.result {
-                let deadline = now + Duration::from_millis(ms as u64);
+            if let Some(deadline) = retry_deadline {
                 s.retry_not_before = Some(deadline);
                 s.due = s.due.max(deadline);
             }
@@ -225,15 +214,33 @@ impl Monitor {
                 notify_auth: false,
             };
         }
+        if attempt.credentials_changed {
+            s.auth = None;
+            if s.error.is_some_and(is_auth) {
+                s.error = None;
+            }
+            s.due = s.retry_not_before.map_or(now, |deadline| deadline.max(now));
+            return Completion { accepted: true, successful: false, notify_auth: false };
+        }
         let mut notify_auth = false;
         let mut successful = false;
         match attempt.result {
-            Some(Ok(data)) => {
+            Some(Ok(mut data)) => {
+                let mut reused_quota = false;
+                if let Some(previous) = s.data.as_ref().filter(|_| attempt.rate_limited) {
+                    for (current, old) in [(&mut data.session, &previous.session), (&mut data.weekly, &previous.weekly)] {
+                        if !current.percentage.is_finite() && old.percentage.is_finite() {
+                            current.percentage = old.percentage;
+                            current.resets_at = current.resets_at.or(old.resets_at);
+                            reused_quota = true;
+                        }
+                    }
+                }
                 successful = true;
                 s.retries = 0;
                 s.error = None;
                 s.auth = None;
-                s.retry_not_before = None;
+                s.retry_not_before = retry_deadline;
                 let reset = [data.session.resets_at, data.weekly.resets_at]
                     .into_iter()
                     .flatten()
@@ -246,7 +253,12 @@ impl Monitor {
                 if let Some(reset_ms) = next_reset_ms(&data, wall) {
                     s.interval_ms = s.interval_ms.min(reset_ms);
                 }
-                s.history.record_success(wall, s.interval_ms);
+                s.interval_ms = s.interval_ms.max(retry_after_ms.unwrap_or(0));
+                if reused_quota {
+                    s.history.expected_interval_ms = s.interval_ms;
+                } else {
+                    s.history.record_success(wall, s.interval_ms);
+                }
                 s.data = Some(data);
             }
             Some(Err(error)) => {
@@ -254,12 +266,7 @@ impl Monitor {
                 s.error = Some(error);
                 s.retries = s.retries.saturating_add(1);
                 s.auth = attempt.auth;
-                s.retry_not_before = match error {
-                    PollError::RateLimited(Some(ms)) => {
-                        Some(now + Duration::from_millis(ms as u64))
-                    }
-                    _ => None,
-                };
+                s.retry_not_before = retry_deadline;
                 s.interval_ms = if let PollError::RateLimited(Some(ms)) = error {
                     ms
                 } else if s.auth.is_some() {
@@ -272,11 +279,8 @@ impl Monitor {
                 s.interval_ms = base;
             }
         }
-        s.due = if s.forced {
-            s.retry_not_before.map_or(now, |deadline| deadline.max(now))
-        } else {
-            now + Duration::from_millis(s.interval_ms as u64)
-        };
+        let due = if s.forced { now } else { now + Duration::from_millis(s.interval_ms as u64) };
+        s.due = s.retry_not_before.map_or(due, |deadline| deadline.max(due));
         Completion {
             accepted: true,
             successful,
@@ -295,7 +299,8 @@ impl Monitor {
             }
             s.history.expected_interval_ms = s.interval_ms;
             if !s.forced {
-                s.due = now + Duration::from_millis(s.interval_ms as u64);
+                let due = now + Duration::from_millis(s.interval_ms as u64);
+                s.due = s.retry_not_before.map_or(due, |deadline| deadline.max(due));
             }
         }
     }
@@ -554,7 +559,7 @@ mod tests {
                 if job.id == 0 {
                     wait.lock().unwrap().recv().unwrap();
                 }
-                execute(job, || Ok(usage(40.0)), |_| vec![])
+                execute(job, |_| Ok(usage(40.0)), |_| vec![])
             },
             move |job, _| {
                 finished.send(job.id).unwrap();
@@ -590,7 +595,7 @@ mod tests {
                 if job.id == 0 {
                     wait.lock().unwrap().recv().unwrap();
                 }
-                execute(job, || Ok(usage(90.0)), |_| vec![])
+                execute(job, |_| Ok(usage(90.0)), |_| vec![])
             },
             move |job, attempt| {
                 assert!(
@@ -615,7 +620,7 @@ mod tests {
         let state = monitor.clone();
         launch(
             jobs,
-            |job| execute(job, || Ok(usage(85.0)), |_| vec![]),
+            |job| execute(job, |_| Ok(usage(85.0)), |_| vec![]),
             move |job, attempt| {
                 assert!(
                     state
@@ -674,7 +679,10 @@ mod tests {
         now: Instant,
         wall: SystemTime,
     ) -> Completion {
-        let attempt = execute(j, || result, |_| vec!["credential-v1".into()]);
+        let attempt = execute(j, |context| {
+            context.credentials = vec!["credential-v1".into()];
+            result
+        }, |_| vec!["credential-v1".into()]);
         m.finish(j, attempt, now, wall, 900_000, true)
     }
     #[test]
@@ -747,7 +755,7 @@ mod tests {
         let cc = jobs.iter().find(|j| j.id == 0).unwrap();
         let skipped = execute(
             cc,
-            || panic!("must not retry unchanged auth"),
+            |_| panic!("must not retry unchanged auth"),
             |_| vec!["credential-v1".into()],
         );
         m.finish(
@@ -761,7 +769,7 @@ mod tests {
         m.force(now + Duration::from_secs(901), false);
         let jobs = m.plan(now + Duration::from_secs(901));
         let cc = jobs.iter().find(|j| j.id == 0).unwrap();
-        let changed = execute(cc, || Ok(usage(20.0)), |_| vec!["credential-v2".into()]);
+        let changed = execute(cc, |_| Ok(usage(20.0)), |_| vec!["credential-v2".into()]);
         assert!(
             m.finish(
                 cc,
@@ -832,7 +840,7 @@ mod tests {
         let restored = m.plan(now + Duration::from_secs(1));
         let auth = execute(
             &restored[0],
-            || panic!("wake must not retry paused authentication"),
+            |_| panic!("wake must not retry paused authentication"),
             |_| vec!["credential-v1".into()],
         );
         m.finish(&restored[0], auth, now, wall, 900_000, true);
@@ -849,9 +857,12 @@ mod tests {
         let job = m.plan(now).remove(0);
         let attempt = execute(
             &job,
-            || Err(PollError::TokenExpired),
-            |mode| {
-                assert_eq!(mode, CredentialWatchMode::Codex);
+            |context| {
+                context.credentials = vec!["codex-credential-v1".into()];
+                Err(PollError::TokenExpired)
+            },
+            |id| {
+                assert_eq!(id, 1);
                 vec!["codex-credential-v1".into()]
             },
         );
@@ -861,11 +872,84 @@ mod tests {
         let job = m.plan(now).remove(0);
         let fresh = execute(
             &job,
-            || Ok(usage(50.0)),
+            |_| Ok(usage(50.0)),
             |_| panic!("manual refresh bypasses unchanged credentials"),
         );
         assert!(m.finish(&job, fresh, now, wall, 900_000, true).successful);
     }
+    #[test]
+    fn old_auth_failure_does_not_pause_a_relogged_provider() {
+        for id in 0..7 {
+            let now = Instant::now();
+            let wall = SystemTime::now();
+            let mut enabled = [false; 7];
+            enabled[id] = true;
+            let mut monitor = Monitor::new(enabled, now);
+            let job = monitor.plan(now).remove(0);
+            let relogged = std::cell::Cell::new(false);
+            let attempt = execute(
+                &job,
+                |context| {
+                    context.credentials = vec!["before-relogin".into()];
+                    relogged.set(true);
+                    Err(PollError::AuthRequired)
+                },
+                |_| vec![if relogged.get() { "new" } else { "before-relogin" }.into()],
+            );
+            assert!(!monitor.finish(&job, attempt, now, wall, 900_000, true).notify_auth);
+            assert_eq!(monitor.plan(now).remove(0).id, id);
+        }
+    }
+
+    #[test]
+    fn partial_quota_success_also_honors_retry_after() {
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut monitor = Monitor::new([true, false, false, false, false, false, false], now);
+        let job = monitor.plan(now).remove(0);
+        let attempt = execute(&job, |context| {
+            context.retry_after_ms = Some(120_000);
+            Ok(usage(90.0))
+        }, |_| vec![]);
+        assert!(monitor.finish(&job, attempt, now, wall, 60_000, true).successful);
+        assert_eq!(monitor.cached().claude_code.unwrap().session.percentage, 90.0);
+        monitor.reconfigure(60_000, true, now, wall);
+        monitor.force(now, true);
+        assert!(monitor.plan(now + Duration::from_secs(119)).is_empty());
+        assert_eq!(monitor.plan(now + Duration::from_secs(120)).len(), 1);
+    }
+
+    #[test]
+    fn partial_rate_limit_without_retry_after_preserves_cached_weekly_and_waits() {
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut monitor = Monitor::new([true, false, false, false, false, false, false], now);
+        let job = monitor.plan(now).remove(0);
+        let mut cached = usage(25.0);
+        cached.weekly.percentage = 40.0;
+        complete(&mut monitor, &job, Ok(cached), now, wall);
+        let later = now + Duration::from_secs(10);
+        let later_wall = wall + Duration::from_secs(10);
+        monitor.force(later, true);
+        let job = monitor.plan(later).remove(0);
+        let attempt = execute(&job, |context| {
+            context.rate_limited = true;
+            let mut data = usage(100.0);
+            data.session.resets_at = Some(wall);
+            data.weekly.percentage = f64::NAN;
+            Ok(data)
+        }, |_| vec![]);
+        monitor.finish(&job, attempt, later, later_wall, 60_000, true);
+        let service = &monitor.services[0];
+        let data = service.data.as_ref().unwrap();
+        assert_eq!(data.session.percentage, 100.0);
+        assert_eq!(data.weekly.percentage, 40.0);
+        assert_eq!(service.history.last_success, Some(wall));
+        monitor.force(later, true);
+        assert!(monitor.plan(later + Duration::from_secs(5)).is_empty());
+        assert_eq!(monitor.plan(later + Duration::from_secs(60)).len(), 1);
+    }
+
     #[test]
     fn upcoming_reset_is_polled_on_time_instead_of_waiting_for_the_base_interval() {
         let now = Instant::now();

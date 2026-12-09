@@ -40,6 +40,72 @@ pub fn message(chinese: bool, weekly: bool) -> &'static str {
     }
 }
 
+pub fn antigravity_details(groups: &[crate::models::QuotaGroup], chinese: bool) -> String {
+    use std::fmt::Write;
+
+    if groups.is_empty() {
+        return String::new();
+    }
+    let mut text = if chinese { "\n分组剩余" } else { "\nUsage by group" }.to_owned();
+    for group in groups {
+        let session = format_group_window(&group.session, chinese);
+        let weekly = format_group_window(&group.weekly, chinese);
+        let weekly_label = if chinese { "周" } else { "weekly" };
+        let _ = write!(text, "\n{}: 5h {session} | {weekly_label} {weekly}", group.name);
+    }
+    text
+}
+
+fn format_group_window(section: &crate::models::UsageSection, chinese: bool) -> String {
+    if !section.percentage.is_finite() {
+        return "--".into();
+    }
+    let percentage = if chinese {
+        crate::poller::remaining_percentage(section.percentage)
+    } else {
+        section.percentage
+    };
+    let Some(reset) = section.resets_at.and_then(crate::native_interop::system_time_to_local) else {
+        return format!("{percentage:.0}%");
+    };
+    let time = format!("{:02}/{:02} {:02}:{:02}", reset.wMonth, reset.wDay, reset.wHour, reset.wMinute);
+    if chinese {
+        format!("{percentage:.0}% · {time} 重置")
+    } else {
+        format!("{percentage:.0}% · resets {time}")
+    }
+}
+
+#[cfg(test)]
+mod antigravity_tests {
+    use super::*;
+    use crate::models::{QuotaGroup, UsageSection};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn antigravity_tooltip_labels_group_values_missing_windows_and_reset_time() {
+        let reset = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let groups = [QuotaGroup {
+            name: "Gemini Models".into(),
+            session: UsageSection { percentage: 12.0, resets_at: Some(reset) },
+            weekly: UsageSection { percentage: f64::NAN, resets_at: None },
+        }, QuotaGroup {
+            name: "Claude and GPT models".into(),
+            session: UsageSection { percentage: 0.0, resets_at: None },
+            weekly: UsageSection { percentage: 50.0, resets_at: None },
+        }];
+        let chinese = antigravity_details(&groups, true);
+        let english = antigravity_details(&groups, false);
+        let local = crate::native_interop::system_time_to_local(reset).unwrap();
+        let time = format!("{:02}/{:02} {:02}:{:02}", local.wMonth, local.wDay, local.wHour, local.wMinute);
+        assert!(chinese.contains(&format!("Gemini Models: 5h 88% · {time} 重置 | 周 --")));
+        assert!(chinese.contains("Claude and GPT models: 5h 100% | 周 50%"));
+        assert!(english.contains(&format!("Gemini Models: 5h 12% · resets {time} | weekly --")));
+        assert!(english.contains("Claude and GPT models: 5h 0% | weekly 50%"));
+        assert!(antigravity_details(&[], true).is_empty());
+    }
+}
+
 /// Called on the UI thread as displayed data and freshness change. Rects
 /// are widget-client coordinates, so the tips also work when it is dragged.
 pub fn sync(owner: HWND, regions: Vec<(RECT, String)>, obsidian: bool) {
